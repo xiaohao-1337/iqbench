@@ -73,6 +73,49 @@ def routes(media):
                "camera_id": int(identity[2]) if identity and identity[2] is not None else None}
 
 
+def optical_context(route):
+    """Read the sensor format and the focus range for the same camera module."""
+    info = {}
+    sensor_node = route.get("sensor_node")
+    if not sensor_node:
+        return info
+    sysfs = Path("/sys/class/video4linux")
+    try:
+        lens = (sysfs / Path(sensor_node).name / "device/of_node/rockchip,camera-module-lens-name").read_bytes()
+        info["lens"] = lens.rstrip(b"\0").decode()
+    except (OSError, UnicodeError):
+        pass
+    def query(node, option):
+        try:
+            result = subprocess.run(["v4l2-ctl", "-d", node, *option], capture_output=True,
+                                    text=True, timeout=2)
+            return result.stdout if result.returncode == 0 else ""
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+    fmt = query(sensor_node, ["--get-subdev-fmt", "pad=0"])
+    if match := re.search(r"Width/Height\s*:\s*(\d+)/(\d+)", fmt):
+        info["resolution"] = f"{match[1]}x{match[2]}"
+    identity = SENSOR.match(route["sensor"])
+    if not identity or not identity[1]:
+        return info
+    candidates = []
+    for node in sysfs.glob("v4l-subdev*"):
+        try:
+            name = (node / "name").read_text().strip()
+        except OSError:
+            continue
+        if name.startswith(identity[1]):
+            controls = query(str(Path("/dev") / node.name), ["--list-ctrls"])
+            match = re.search(r"\bfocus_absolute\b[^\n]*\bmin=(-?\d+)\s+max=(\d+)", controls)
+            if match:
+                candidates.append((int(match[1]), int(match[2])))
+    if len(candidates) == 1:
+        low, high = candidates[0]
+        if max(0, low) <= min(64, high):
+            info["focus_range"] = (max(0, low), min(64, high))
+    return info
+
+
 def isp_version(route):
     # RKAIQ itself reads the driver suffix of the statistics node via VIDIOC_QUERYCAP.
     if not route.get("stats_node"):

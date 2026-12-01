@@ -84,7 +84,8 @@ class GuideWindow(QWidget):
         self.live = label("", "muted", wrap=True)
         self.live.setAccessibleName("设备会话")
         body.addWidget(self.live)
-        body.addWidget(label("离线原理示意 · 实机效果请看采集窗口", "eyebrow", wrap=True))
+        self.figure_heading = label("离线原理示意 · 实机效果请看采集窗口", "eyebrow", wrap=True)
+        body.addWidget(self.figure_heading)
 
         comparison = QHBoxLayout()
         self.plates = []
@@ -112,8 +113,11 @@ class GuideWindow(QWidget):
         controls.addStretch()
         body.addWidget(self.player)
         self.paragraphs = []
+        self.headings = []
         for heading in ("先看哪里", "可能的代价", "实机怎么试"):
-            body.addWidget(label(heading, "eyebrow"))
+            heading_label = label(heading, "eyebrow")
+            self.headings.append(heading_label)
+            body.addWidget(heading_label)
             paragraph = label("", wrap=True)
             body.addWidget(paragraph)
             self.paragraphs.append(paragraph)
@@ -167,6 +171,15 @@ class GuideWindow(QWidget):
         topic = TOPICS[key]
         self.intro.setText(topic.hint)
         self.refresh_context()
+        has_figure = bool(topic.states)
+        for widget in (self.figure_heading, self.baseline, self.variant, *self.plates, *self.headings, *self.paragraphs):
+            widget.setVisible(has_figure)
+        if not has_figure:
+            self.atlas = QPixmap()
+            self.frames = 1
+            self.index = 0
+            self.player.hide()
+            return
         self.atlas = QPixmap(str(ASSET_DIR / f"{topic.asset or key}.png"))
         self.frames = max(1, self.atlas.height() // FRAME.height())
         self.index = 0

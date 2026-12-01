@@ -11,6 +11,7 @@ class Control(NamedTuple):
     step: float | None = None
     choices: tuple[tuple[int | str, str], ...] = ()
     scale: float = 1
+    hint: str = ""
 
     @property
     def switch(self):
@@ -49,6 +50,18 @@ AE_GROUPS = (
      tuple(f"hdr{frame}_gain" for frame in range(1, 4))),
 )
 
+AE_FLAGS = {
+    f"{prefix}_fix_{kind}": Control(f"固定{label}", f"{EXPOSURE}/stManual/{group}/{flag}",
+                                    hint=f"启用后使用手动{label}；关闭后由 AE 调整该分量。")
+    for prefix, group in (("ae", "LinearAE"), ("hdr", "HdrAE"))
+    for kind, label, flag in (("time", "曝光时间", "ManualTimeEn"), ("gain", "模拟增益", "ManualGainEn"))
+}
+
+
+def exposure_flag(key):
+    prefix, kind = key.split("_", 1)
+    return f"{'ae' if prefix == 'ae' else 'hdr'}_fix_{kind}"
+
 
 def manual_controls():
     for group, times, gains in AE_GROUPS:
@@ -64,6 +77,7 @@ LIVE_AE_CONTROLS = {
     "ae_mode": Control("曝光模式", EXPOSURE + "/AecOpType", choices=(
         ("RK_AIQ_OP_MODE_AUTO", "自动"), (MANUAL_EXPOSURE, "手动"))),
     **dict(manual_controls()),
+    **AE_FLAGS,
 }
 
 # Older desktops construct the linear sliders from these bounds. Live validation uses device ranges.
@@ -74,7 +88,9 @@ AE_CONTROLS = {
 }
 
 EXPOSURE_IQ_CONTROLS = {
-    "ae_ev": Control("曝光补偿 (%)", "/ae_calib/LinearAeCtrl/Evbias", -100, 100, 1),
+    "ae_ev": Control("线性曝光补偿 (%)", "/ae_calib/LinearAeCtrl/Evbias", -500, 500, 1),
+    "hdr_ev": Control("多帧曝光补偿 (%)", "/ae_calib/HdrAeCtrl/Evbias", -500, 500, 1,
+                      hint="在多帧自动曝光下调整目标亮度。"),
     "ae_flicker": Control("防频闪", "/ae_calib/CommCtrl/AecAntiFlicker/enable"),
     "ae_flicker_hz": Control("防频闪频率", "/ae_calib/CommCtrl/AecAntiFlicker/Frequency", choices=(
         ("AECV2_FLICKER_FREQUENCY_50HZ", "50 Hz"), ("AECV2_FLICKER_FREQUENCY_60HZ", "60 Hz"))),
@@ -106,7 +122,14 @@ DETAIL_CONTROLS = {
     "cnr": Control("色度降噪（CNR）", "/cnr_v2/TuningPara/enable"),
     "sharp": Control("锐化", "/sharp_v4/TuningPara/enable"),
     "dpcc": Control("坏点校正（DPCC）", "/adpcc_calib/DpccTuningPara/Enable"),
+    **{key: Control(name, "/adpcc_calib/DpccTuningPara/Fast_Mode/"+field,
+                    hint="当前 ISO 的对应等级只在模块、快速模式及对应坏点类型均开启时参与处理。")
+       for key, name, field in (("dpcc_fast", "快速坏点校正", "Fast_mode_en"),
+                                ("dpcc_single", "单坏点", "Single_enable"),
+                                ("dpcc_double", "双坏点", "Double_enable"),
+                                ("dpcc_triple", "三坏点", "Triple_enable"))},
     "gic": Control("绿色不平衡校正（GIC）", "/agic_calib_v21/GicTuningPara/enable"),
+    "debayer": Control("去马赛克", "/debayer/param/debayer_en", hint="按 ISO 调整插值锐度及高频偏移。"),
 }
 
 TONE_CONTROLS = {
@@ -117,9 +140,41 @@ TONE_CONTROLS = {
     "lut3d": Control("3D LUT", "/lut3d_calib/common/enable"),
     "drc": Control("动态范围压缩（DRC）", "/adrc_calib_v11/DrcTuningPara/Enable"),
     "dehaze": Control("去雾／增强模块", "/adehaze_calib_v11/DehazeTuningPara/Enable"),
+    "dehaze_filter": Control("去雾子功能", "/adehaze_calib_v11/DehazeTuningPara/dehaze_setting/en",
+                             hint="开启去雾时关闭增强；总开关决定是否处理。"),
     "enhance": Control("细节增强", "/adehaze_calib_v11/DehazeTuningPara/enhance_setting/en"),
 }
 
+IQ_MODES = (("RK_AIQ_OP_MODE_AUTO", "自动"), (MANUAL_EXPOSURE, "手动"))
+OPTICS = {
+    "ldch": Control("水平畸变校正", "/aldch/param/ldch_en", hint="使用当前镜头的畸变标定。"),
+    "ldch_level": Control("畸变校正等级", "/aldch/param/correct_level", 0, 255, 1,
+                          hint="启用 LDCH 后生效，上限取所选镜头的有效配置。"),
+    "af_mode": Control("对焦标定模式", "/af_v30/TuningPara/af_mode", choices=tuple(
+        ("CalibDbV2_AFMODE_"+field, label) for field, label in (
+            ("AUTO","自动"), ("MACRO","微距"), ("INFINITY","无穷远"), ("FIXED","固定"),
+            ("EDOF","扩展景深"), ("CONT_VIDEO","连续视频"), ("CONT_PICTURE","连续拍照"),
+            ("ZOOM_ONESHOT","变焦后单次"))), hint="选择 AF 标定分支。镜头运动依赖对焦马达。"),
+    "af_position": Control("固定焦点标定码", "/af_v30/TuningPara/fixed_mode/code", 0, 64, 1,
+                           hint="固定对焦模式使用此码值。范围取当前镜头马达与 IQ 的交集。"),
+    **{f"af_{kind}{axis}": Control(f"{name}窗口{label}", f"/af_v30/TuningPara/{kind}win_{axis}",
+                                  0, 2000, 1, hint="调整对焦统计的取样区域。")
+       for kind, name in (("", "拍照"), ("video_", "视频"))
+       for axis, label in (("h_offs", "水平偏移"), ("v_offs", "垂直偏移"),
+                           ("h_size", "宽度"), ("v_size", "高度"))},
+}
+COLOR_SPACE = {
+    "csm": Control("色彩空间转换模式", "/csm/TuningPara/op_mode", choices=IQ_MODES,
+                   hint="手动使用自定义 3×3 系数和偏移。ISP30 全范围转换配合 CGC 控制输出范围。"),
+    "csm_full": Control("CSM 全范围输出", "/csm/TuningPara/full_range",
+                        hint="ISP30 使用全范围 CSM；切到手动时一并开启。有限范围由 CGC 设置。"),
+    "csm_y": Control("Y 偏移", "/csm/TuningPara/y_offset", 0, 63, 1, hint="CSM 手动模式使用该偏移。"),
+    "csm_c": Control("色度偏移", "/csm/TuningPara/c_offset", 0, 255, 1, hint="CSM 手动模式使用该偏移。"),
+    "cgc": Control("色域压缩模式", "/cgc/TuningPara/op_mode", choices=IQ_MODES, hint="切到手动后设置输出范围和压缩。"),
+    "cgc_limit": Control("有限范围输出", "/cgc/TuningPara/cgc_yuv_limit", hint="手动模式开启后执行范围转换。"),
+    "cgc_ratio": Control("色域压缩", "/cgc/TuningPara/cgc_ratio_en", hint="在手动、有限范围输出时使用。"),
+}
+
 IQ_CONTROLS = {**COLORS, "enable": MODES["enable"], **GAMMA, **EXPOSURE_IQ_CONTROLS,
-               **WB_CONTROLS, **DETAIL_CONTROLS, **TONE_CONTROLS}
+               **WB_CONTROLS, **DETAIL_CONTROLS, **TONE_CONTROLS, **OPTICS, **COLOR_SPACE}
 PARAMETERS = {**MODES, **IQ_CONTROLS, **LIVE_AE_CONTROLS}

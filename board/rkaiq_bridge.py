@@ -12,12 +12,12 @@ from dataclasses import dataclass, field
 from rkaiq_calibration import Calibration, same as same_calibration
 
 from rkaiq_controls import (
-    AE_CONTROLS, AE_GROUPS, COLORS, CPROC, EXPOSURE, EXPOSURE_FRAMES, EXPOSURE_INFO,
+    AE_CONTROLS, AE_FLAGS, AE_GROUPS, exposure_flag, COLORS, CPROC, EXPOSURE, EXPOSURE_FRAMES, EXPOSURE_INFO,
     GAMMA_CURVE, GAMMA_PATH, GRAY_CPSL, GRAY_OFF, GRAY_ON, IQ_CONTROLS, MANUAL_EXPOSURE, PARAMETERS, WORK_MODE,
 )
 from rkaiq_gray import GRAY_SET, U32, gray_mode, read_exact, request
 from rkaiq_media import (
-    discover, iq_choices, iq_files, iq_name, isp_version, listener_for, loaded_iq, owner, process_handles, server_handles,
+    discover, iq_choices, iq_files, iq_name, isp_version, listener_for, loaded_iq, optical_context, owner, process_handles, server_handles,
 )
 
 
@@ -31,7 +31,7 @@ IQ_PATHS = {
     "gamma_curve": GAMMA_CURVE,
     "ae_mode": AE_COMM + "/AecOpType",
     **{key: AE_MANUAL + spec.path.removeprefix(EXPOSURE + "/stManual")
-       for key, spec in AE_CONTROLS.items() if spec.step is not None},
+       for key, spec in AE_CONTROLS.items() if key != "ae_mode"},
     "gray": PARAMETERS["gray"].path,
 }
 IQ_READS = {key: path.rsplit("/", 1)[0] if path.startswith((CPROC + "/", GAMMA_PATH + "/")) else path
@@ -205,53 +205,62 @@ def exposure_capabilities(path, attributes):
             value = optional_value(info, f"{root}/{exp}/{real_field}")
             if number(value) and value > 0:
                 current[key] = value * AE_CONTROLS[key].scale
+    if frames == 1:
+        luma = optional_value(info, "/LinAeInfo/MeanLuma")
+        if number(luma):
+            current["mean_luma"] = luma
     return mode, group, ranges, current
 
 
-def ae_parameters(path, updates, available, edited=None, iq_flags=()):
+def ae_parameters(path, updates, available, edited=None, *, restoring=False):
     attributes = (exchange(path, [EXPOSURE]) if updates else read_parameters(path, [EXPOSURE])).get(EXPOSURE)
     mode, group, ranges, current = exposure_capabilities(path, attributes)
-    keys = ({"ae_mode"} | ranges.keys()) & available
+    flags = {k for k, spec in AE_FLAGS.items() if group and f"/{group}/" in spec.path}
+    keys = ({"ae_mode"} | ranges.keys() | flags) & available
     state = exposure_state(attributes, keys)
     if not updates:
-        return state, ranges, mode
+        return state, ranges, mode, current
+    if not updates.keys() <= state.keys():
+        raise ValueError("工作模式或曝光能力已变化，请刷新后重试")
+    desired = {**state, **updates}
+    manual = desired.get("ae_mode") == MANUAL_EXPOSURE
+    if updates.keys() - {"ae_mode"} and not manual and not restoring:
+        raise ValueError("需使用手动曝光才能调整固定分量")
+    if manual and state.get("ae_mode") != MANUAL_EXPOSURE and (not flags or not flags <= state.keys()):
+        raise ValueError("缺少当前工作模式的手动分量使能读数")
 
-    entering = updates.get("ae_mode") == MANUAL_EXPOSURE and state.get("ae_mode") != MANUAL_EXPOSURE
-    changes = {}
-    seeded = {}
-    if entering:
-        frames = EXPOSURE_FRAMES.get(mode)
-        if frames is None or len(ranges) != frames * 2 or not ranges.keys() <= available:
-            raise ValueError("设备或所选 IQ 场景缺少当前工作模式的完整手动曝光参数")
-        for key, (low, high) in ranges.items():
-            value = current.get(key)
-            if value is None:
-                value = exposure_state(attributes, (key,)).get(key)
-            if value is None:
-                raise ValueError("设备未返回可用于切换手动模式的曝光值")
-            seeded[key] = min(high, max(low, value))
-    flags = set()
-    for key, value in {**seeded, **updates}.items():
+    # Preserve each independent flag. Seed only a newly fixed component.
+    changes = updates.copy()
+    for key in ranges:
+        flag = exposure_flag(key)
+        if key in updates and not desired.get(flag) and not restoring:
+            raise ValueError(f"需先启用{AE_FLAGS[flag].label}")
+        if not restoring and manual and desired.get(flag) and (state.get("ae_mode") != MANUAL_EXPOSURE or not state.get(flag)):
+            if key not in state:
+                raise ValueError("设备缺少可读的手动曝光值")
+            low, high = ranges[key]
+            changes.setdefault(key, min(high, max(low, current.get(key, state[key]))))
+    for flag in flags:
+        if changes.get(flag) or (manual and state.get("ae_mode") != MANUAL_EXPOSURE and desired.get(flag)):
+            component = flag.rsplit("_", 1)[1]
+            if sum(k.endswith("_"+component) for k in ranges.keys() & state.keys()) != EXPOSURE_FRAMES[mode]:
+                raise ValueError("缺少固定曝光分量的有效范围")
+    writes = {}
+    for key, value in changes.items():
         spec = AE_CONTROLS[key]
-        if key != "ae_mode":
-            if key not in ranges or not (state.get("ae_mode") == MANUAL_EXPOSURE or entering):
-                raise ValueError(f"当前工作模式无法调整 {spec.label}")
+        if key in ranges:
             low, high = ranges[key]
             if not low <= value <= high:
                 raise ValueError(f"{spec.label} 超出设备范围 {low:.6g}–{high:.6g}")
-            flag = "ManualTimeEn" if key.endswith("_time") else "ManualGainEn"
-            flag_path = f"/{group}/{flag}"
-            if optional_value(attributes, "/stManual" + flag_path) not in (0, 1) or flag_path not in iq_flags:
-                raise ValueError("设备或所选 IQ 场景缺少当前工作模式的手动曝光开关")
-            flags.add("/stManual" + flag_path)
-            changes[EXPOSURE + "/stManual" + flag_path] = 1
-        changes[spec.path] = value / spec.scale if spec.step is not None else value
-    source = exchange(path, [EXPOSURE], changes)[EXPOSURE]
-    state = exposure_state(source, keys)
-    if any(optional_value(source, flag) != 1 for flag in flags):
-        raise OSError("设备未确认手动曝光开关")
-    confirm_updates(state, {**seeded, **updates}, edited)
-    return state, ranges, mode
+            value /= spec.scale
+        writes[spec.path] = int(value) if key in flags else value
+    confirmed_attributes = exchange(path, [EXPOSURE], writes)[EXPOSURE]
+    state = exposure_state(confirmed_attributes, keys)
+    confirm_updates(state, changes, edited)
+    mode_after, _, ranges_after, current_after = exposure_capabilities(path, confirmed_attributes)
+    if mode_after != mode:
+        raise ValueError("工作模式在写入后发生变化，请重新核对刷新的读数")
+    return state, ranges_after, mode_after, current_after
 
 
 def compatible_value(key, value):
@@ -262,7 +271,7 @@ def compatible_value(key, value):
                 and all(type(point) is int and 0 <= point <= 4095 for point in value)
                 and all(left <= right for left, right in zip(value, value[1:])))
     spec = PARAMETERS[key]
-    if key in COLORS or key == "gamma_offset":
+    if isinstance(spec.step, int) and key not in ("ae_ev", "hdr_ev"):
         return type(value) is int and spec.minimum <= value <= spec.maximum
     if spec.choices:
         return any(value == option for option, _ in spec.choices)
@@ -280,20 +289,55 @@ def normalize_value(key, value):
     return value * spec.scale if spec.scale != 1 else value
 
 
-def read_live(path, available, calibration):
+def runtime_context(path, available):
+    # Expose only read-back algorithm results; the selected IQ scene can differ from the active one.
+    probes = {
+        "drc": ("/uapi/0/adrc_uapi/Info", {"iso": "/CtrlInfo/ISO", "env": "/CtrlInfo/EnvLv",
+                                          "drc_gain": "/ValidParams/DrcGain/DrcGain",
+                                          "highlight": "/ValidParams/HiLight/Strength",
+                                          "local_weight": "/ValidParams/LocalSetting/LocalWeit"}),
+        "enhance": ("/uapi/0/adehaze_uapi/Info", {"dehaze_strength": "/MDehazeStrth",
+                                                    "enhance_strength": "/MEnhanceStrth"}),
+        "csm": ("/uapi/0/acsm_uapi/manual", {"csm_mode": "/op_mode", "full_range": "/full_range"}),
+        "ccm": ("/uapi/0/accm_uapi/Info", {"ccm1": "/ccmname1", "ccm2": "/ccmname2"}),
+        "ccm_mode": ("/uapi/0/accm_uapi/mode", {"ccm_mode": "/mode"}),
+        "lut3d": ("/uapi/0/a3dlut_uapi/mode", {"lut_mode": "/mode"}),
+    }
+    active = [entry for k, entry in probes.items() if ("ccm" if k == "ccm_mode" else k) in available]
+    if "drc" not in available and available & {"ynr", "cnr", "sharp", "blc", "bayer2d", "bayer3d", "gic"}:
+        active.append(probes["drc"])
+    if "ldch_level" in available:
+        active.append(("/aldch/param", {"ldch_max": "/correct_level_max"}))
+    ctx = {}
+    if active:
+        raw = read_parameters(path, [root for root, _ in active])
+        for root, fields in active:
+            for name, member in fields.items():
+                value = optional_value(raw.get(root), member)
+                if isinstance(value, bool) or (isinstance(value, str) and value.strip()) or number(value):
+                    ctx[name] = value
+    return ctx
+
+
+def read_live(path, available, calibration, *, runtime=True):
     state = iq_parameters(path, {}, available)
     if "gray" in available:
         try:
             state["gray"] = gray_mode(path)
         except READ_ERRORS:
             pass
-    ae, ranges, mode = ae_parameters(path, {}, available) if available & AE_CONTROLS.keys() else ({}, {}, None)
+    ae, ranges, mode, current = ae_parameters(path, {}, available) if available & AE_CONTROLS.keys() else ({}, {}, None, {})
+    if mode is None and available & {"ae_ev", "hdr_ev"}:
+        mode = optional_value(read_parameters(path, [WORK_MODE]).get(WORK_MODE), "/mode")
     state.update(ae)
     state.update(calibration.read(path, available, read_parameters))
-    return {"state": state, "ranges": ranges, "work_mode": mode, "full_state": True}
+    reply = {"state": state, "ranges": ranges, "work_mode": mode, "actual_exposure": current, "full_state": True}
+    if runtime:
+        reply["runtime"] = runtime_context(path, available) if calibration.scene_key == "scene_isp30" else {}
+    return reply
 
 
-def update_live(session, updates):
+def update_live(session, updates, *, restoring=False):
     if not isinstance(updates, dict):
         raise ValueError("无效的参数请求")
     if not updates:
@@ -321,10 +365,9 @@ def update_live(session, updates):
             if group in session.calibration.tables:
                 state = update_calibration(session, group, changes)
             elif group == "ae":
-                flags = {f"/{name}/{flag}" for name, _, _ in AE_GROUPS for flag in ("ManualTimeEn", "ManualGainEn")
-                         if optional_value(session.reference, f"{AE_MANUAL}/{name}/{flag}") in (0, 1)}
-                state, ranges, mode = ae_parameters(session.path, changes, session.baseline.keys(), session.edited, flags)
-                reply.update(ranges=ranges, work_mode=mode)
+                state, ranges, mode, current = ae_parameters(
+                    session.path, changes, session.baseline.keys(), session.edited, restoring=restoring)
+                reply.update(ranges=ranges, work_mode=mode, actual_exposure=current)
                 for key in AE_CONTROLS:
                     session.state.pop(key, None)
             elif group == "gray":
@@ -332,6 +375,43 @@ def update_live(session, updates):
                 state = {"gray": gray_mode(session.path)}
                 confirm_updates(state, changes, session.edited)
             else:
+                if "dehaze_filter" in changes or "enhance" in changes:
+                    changes = changes.copy()
+                    if changes.get("dehaze_filter") and changes.get("enhance") and not restoring:
+                        raise ValueError("去雾与增强不能同时启用")
+                    for key, other in (("dehaze_filter", "enhance"), ("enhance", "dehaze_filter")):
+                        if changes.get(key) and not restoring:
+                            if other not in session.state:
+                                raise ValueError("无法确认互斥子功能状态")
+                            changes[other] = False
+                if "ae_ev" in changes or "hdr_ev" in changes:
+                    work = read_parameters(session.path, [WORK_MODE]).get(WORK_MODE)
+                    frames = EXPOSURE_FRAMES.get(optional_value(work, "/mode"))
+                    if not restoring and (not frames or ("ae_ev" in changes) != (frames == 1)):
+                        raise ValueError("当前工作模式与补偿分支不符，请刷新")
+                    if not restoring:
+                        ae = read_parameters(session.path, [EXPOSURE]).get(EXPOSURE)
+                        if optional_value(ae, "/AecOpType") != "RK_AIQ_OP_MODE_AUTO":
+                            raise ValueError("需确认自动曝光模式后调整曝光补偿")
+                if "af_position" in changes:
+                    if not restoring:
+                        mode_path = IQ_PATHS["af_mode"]
+                        af_mode = changes.get("af_mode") or read_parameters(session.path, [mode_path]).get(mode_path)
+                        if af_mode != "CalibDbV2_AFMODE_FIXED":
+                            raise ValueError("当前焦点未处于固定模式")
+                    bounds = optical_context(session.route).get("focus_range")
+                    if not bounds or not bounds[0] <= changes["af_position"] <= bounds[1]:
+                        raise ValueError("未确认当前镜头支持此焦点位置")
+                if not restoring and ("csm_full" in changes or changes.get("csm") == MANUAL_EXPOSURE):
+                    if "csm_full" not in session.state or not changes.get("csm_full", True):
+                        raise ValueError("ISP30 手动 CSM 需要启用全范围转换；有限范围请使用 CGC")
+                    changes = {**changes, "csm_full": True}
+                if "ldch_level" in changes:
+                    limit_path = "/aldch/param/correct_level_max"
+                    limits = [optional_value(session.reference, limit_path),
+                              read_parameters(session.path, [limit_path]).get(limit_path)]
+                    if any(number(limit) and changes["ldch_level"] > limit for limit in limits):
+                        raise ValueError("等级超出当前镜头的校正上限")
                 state = iq_parameters(session.path, changes, session.state.keys(), session.edited)
             reply["state"].update(state)
         except READ_ERRORS as error:
@@ -339,6 +419,21 @@ def update_live(session, updates):
     session.state.update(reply["state"])
     if errors:
         reply["warning"] = " · ".join(errors)
+    return reply
+
+
+def restore_initial(session):
+    current = read_live(session.path, session.baseline.keys(), session.calibration, runtime=False)["state"]
+    session.state = current
+    changes = {key: value for key, value in session.initial.items() if key in current and current[key] != value}
+    warning = update_live(session, changes, restoring=True).get("warning") if changes else None
+    reply = read_live(session.path, session.baseline.keys(), session.calibration)
+    session.state = reply["state"].copy()
+    remaining = [k for k, value in session.initial.items() if not matches(session.state.get(k), value)]
+    if remaining:
+        reply["warning"] = "未能恢复：" + "、".join(remaining[:12])
+        if warning:
+            reply["warning"] += " · " + warning
     return reply
 
 
@@ -449,31 +544,123 @@ def replace_iq_value(patch, scene, path, value, *, exact=False):
     patch[field] = value
 
 
-def export_iq(session):
+class ExportConflicts(ValueError):
+    def __init__(self, conflicts):
+        super().__init__("标定值在确认后发生变化")
+        self.conflicts = conflicts
+
+
+def export_choice(decisions, key, entry, conflicts):
+    decision = (decisions or {}).get(key)
+    if (isinstance(decision, dict) and decision.get("target") == entry["target"]
+            and decision.get("live") == entry["live"] and decision.get("use") in ("target", "live")):
+        return decision["use"]
+    conflicts[key] = entry
+    return None
+
+
+def export_dependencies(session, key):
+    cell = session.calibration.cells.get(key)
+    if cell:
+        sheet = session.calibration.tables[cell[0]]
+        topic = sheet.topic
+        if topic == "dpcc":
+            column = sheet.columns[int(key.rsplit("/", 1)[1])].field
+            return ("dpcc", "dpcc_fast", "dpcc_" + column.split("_")[0].lower())
+        if topic in ("enhance", "dehaze_filter"):
+            return ("dehaze", topic)
+        if topic == "csm":
+            return ("csm", "csm_full")
+        return (topic,)
+    if key in COLORS:
+        return ("enable",)
+    if key in ("gamma_curve", "gamma_offset"):
+        return ("gamma_enable",)
+    if key in AE_FLAGS:
+        return ("ae_mode",)
+    if key in AE_CONTROLS and key != "ae_mode":
+        return ("ae_mode", exposure_flag(key))
+    if key.startswith("wb_") and key != "wb_mode":
+        return ("wb_mode",) if key == "wb_manual" else ("wb_mode", "wb_manual")
+    if key.startswith("dpcc_"):
+        return ("dpcc",) if key == "dpcc_fast" else ("dpcc", "dpcc_fast")
+    if key.startswith("af_") and key != "af_mode":
+        return ("af_mode",)
+    return {"dehaze_filter": ("dehaze",), "enhance": ("dehaze",), "ldch_level": ("ldch",),
+            "csm": ("csm_full",),
+            "csm_y": ("csm", "csm_full"), "csm_c": ("csm", "csm_full"), "cgc_limit": ("cgc",),
+            "cgc_ratio": ("cgc", "cgc_limit"), "ae_flicker_hz": ("ae_flicker",)}.get(key, ())
+
+
+def export_iq(session, decisions=None):
     if not session.edited:
         return session.iq
-    live = read_live(session.path, session.edited, session.calibration)
+    if decisions is not None and not isinstance(decisions, dict):
+        raise ValueError("无效的导出选择")
+    requested = session.edited.copy()
+    parents = {key: set(export_dependencies(session, key)) & session.baseline.keys() for key in session.edited}
+    for deps in parents.values():
+        requested.update(deps)
+    if requested & {"dehaze_filter", "enhance"}:
+        requested.update({"dehaze_filter", "enhance"} & session.baseline.keys())
+    if requested & AE_CONTROLS.keys():
+        requested.update(AE_CONTROLS.keys() & session.baseline.keys())
+    live = read_live(session.path, requested, session.calibration, runtime=False)
     state = live["state"]
     if missing := session.edited - state.keys():
         raise ValueError("保存前无法确认以下已修改参数：" + "、".join(sorted(missing)))
+    conflicts = {}
+    for key, target in session.calibration_targets.items():
+        live_value = state[key]
+        if same_calibration(live_value, target):
+            state[key] = target
+            continue
+        sheet_key, row, col = key.split("/")
+        sheet = session.calibration.tables[sheet_key]
+        entry = {"name": f"{sheet.name} · {sheet.labels[int(row)]} · {sheet.columns[int(col)].label}",
+                 "target": target, "live": live_value}
+        choice = export_choice(decisions, key, entry, conflicts)
+        if choice:
+            state[key] = entry[choice]
     changed = {key for key in session.edited
                if not (same_calibration if key in session.calibration.cells else matches)(
                    state[key], session.initial.get(key, session.baseline[key]))}
+    # If the export scene has different parents, retain its preset or explicitly
+    # reproduce the live settings. Never alter the running camera to resolve an export.
+    entered_manual = "ae_mode" in changed and state["ae_mode"] == MANUAL_EXPOSURE
+    if entered_manual:
+        changed.update(k for k in live["ranges"] if k in session.edited and state.get(exposure_flag(k)))
+    if "csm" in changed and state["csm"] == MANUAL_EXPOSURE and state.get("csm_full"):
+        changed.add("csm_full")
+    required = {p for key in changed for p in parents.get(key, ())}
+    if entered_manual:
+        required.update(AE_FLAGS.keys() & state.keys())
+    required -= changed
+    for key in sorted(required):
+        if key not in state:
+            raise ValueError(f"无法核对导出依赖：{PARAMETERS[key].label}")
+        base = session.baseline[key]
+        if matches(state[key], base):
+            continue
+        entry = {"name": PARAMETERS[key].label, "target": base, "live": state[key],
+                 "labels": ["沿用导出场景", "采用板端设置"]}
+        choice = export_choice(decisions, "dependency/"+key, entry, conflicts)
+        if choice == "live":
+            changed.add(key)
+    if conflicts:
+        raise ExportConflicts(conflicts)
     if not changed:
         return session.iq
 
     iq = deepcopy(session.iq)
     scene = session.reference
     patch = scene_entry(iq, session.scene_index).setdefault(session.calibration.scene_key, {})
-    entered_manual = "ae_mode" in changed and state["ae_mode"] == MANUAL_EXPOSURE
-    manual = session.edited & live["ranges"].keys() if entered_manual else changed & live["ranges"].keys()
-    changed.update(manual)
+    for key, other in (("dehaze_filter", "enhance"), ("enhance", "dehaze_filter")):
+        if key in changed and state[key] and state.get(other) is False:
+            changed.add(other)
     for key in changed:
         value = state[key]
         if key in session.calibration.cells:
-            requested = session.calibration_targets[key]
-            if same_calibration(value, requested):
-                value = requested
             replace_iq_value(patch, scene, session.calibration.cells[key][1], value, exact=True)
             continue
         if key == "gray":
@@ -483,13 +670,6 @@ def export_iq(session):
         elif key in AE_CONTROLS and AE_CONTROLS[key].step:
             value /= AE_CONTROLS[key].scale
         replace_iq_value(patch, scene, IQ_PATHS[key], value)
-    if manual:
-        attrs = exchange(session.path, [EXPOSURE])[EXPOSURE]
-        for group, times, gains in AE_GROUPS:
-            for keys, flag in ((times, "ManualTimeEn"), (gains, "ManualGainEn")):
-                if manual.intersection(keys):
-                    value = iq_value(attrs, f"/stManual/{group}/{flag}")
-                    replace_iq_value(patch, scene, f"{AE_MANUAL}/{group}/{flag}", value)
     return iq
 
 
@@ -549,6 +729,10 @@ def select_node(video, media, sensor, filename, scene_name=None, scene_lookup=Fa
     if not listener or not os.path.lexists(path):
         return {**reply, "offline": "所选 sensor 的调参 socket 不可用"}, None
 
+    optics = optical_context(route) if scene_key == "scene_isp30" else {}
+    if "focus_range" not in optics:
+        defaults.pop("af_position", None)
+    reply["optics"] = optics
     live = read_live(path, defaults.keys(), calibration)
     if not live["state"]:
         return {**reply, "offline": "所选 RKAIQ 会话没有可读回的调参项"}, None
@@ -580,10 +764,14 @@ def main():
                         or selected.listener != listener_for(selected.route, selected.path, handles)):
                     selected = None
                     reply = {"error": "所选节点的 3A 会话已变化，请重新扫描", "reselect": True}
-                elif message == {"export": True}:
-                    reply = {"iq": export_iq(selected)}
+                elif message == {"restore": True}:
+                    reply = restore_initial(selected)
+                elif message.get("export") is True:
+                    reply = {"iq": export_iq(selected, message.get("decisions"))}
                 else:
                     reply = update_live(selected, message["set"])
+        except ExportConflicts as conflict:
+            reply = {"conflicts": conflict.conflicts}
         except (OSError, ValueError, TypeError, IndexError, KeyError, subprocess.TimeoutExpired) as error:
             reply = {"error": str(error)}
         print(json.dumps(reply), flush=True)

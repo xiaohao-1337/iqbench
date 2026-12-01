@@ -6,7 +6,7 @@ import sys
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
-    QApplication, QFileDialog, QHBoxLayout, QMainWindow, QMessageBox, QScrollArea, QStackedWidget,
+    QApplication, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QTableWidget, QTableWidgetItem, QHBoxLayout, QMainWindow, QMessageBox, QScrollArea, QStackedWidget,
     QVBoxLayout, QWidget,
 )
 
@@ -44,6 +44,8 @@ class Window(QMainWindow):
         self.refresh_queued = False
         self.scan_queued = False
         self.export_target = None
+        self.export_decisions = {}
+        self.restore_queued = False
         self.selection = None
         self.flush = QTimer(self)
         self.flush.setSingleShot(True)
@@ -130,6 +132,8 @@ class Window(QMainWindow):
         self.initial.clear()
         self.sent.clear()
         self.pending.clear()
+        self.restore_queued = False
+        self.export_decisions.clear()
         self.refresh_queued = False
         self.scan_queued = False
         self.export_target = None
@@ -164,6 +168,15 @@ class Window(QMainWindow):
 
     def finish_tuning(self, operation, reply):
         self.sent.clear()
+        if operation == "export" and "conflicts" in reply:
+            choices = self.resolve_export_conflicts(reply["conflicts"])
+            if choices is None:
+                self.export_target = None
+                self.workbench.set_status("已取消导出")
+            else:
+                self.export_decisions.update(choices)
+            self.render()
+            return
         if "state" in reply:
             if reply.get("full_state"):
                 self.state.clear()
@@ -172,7 +185,9 @@ class Window(QMainWindow):
                     self.state.pop(key, None)
             self.state.update(reply["state"])
             if "ranges" in reply:
-                self.workbench.set_exposure(reply["ranges"], reply.get("work_mode"))
+                self.workbench.set_exposure(reply["ranges"], reply.get("work_mode"), reply.get("actual_exposure", {}))
+            if "runtime" in reply:
+                self.workbench.set_runtime(reply["runtime"])
 
         error = reply.get("error", reply.get("warning"))
         if error is not None or operation == "export":
@@ -222,6 +237,9 @@ class Window(QMainWindow):
                 and changes and changes.keys() <= self.state.keys()):
             if not self.pending:
                 self.workbench.set_status("正在应用调参改动…", "busy")
+            for key, other in (("enhance", "dehaze_filter"), ("dehaze_filter", "enhance")):
+                if changes.get(key) and other in self.state and other not in changes:
+                    self.pending[other] = False
             self.pending.update(changes)
             self.workbench.update_targets({**self.sent, **self.pending})
             self.kick()
@@ -235,16 +253,44 @@ class Window(QMainWindow):
         self.kick()
 
     def restore(self):
-        self.pending = {key: value for key, value in self.initial.items()
-                        if value != self.sent.get(key, self.state.get(key))}
-        self.render()
-        self.refresh()
-
-    def restore_gamma(self):
-        self.pending.update({key: value for key, value in self.workbench.defaults.items()
-                             if key.startswith("gamma_") and key in self.state})
+        self.pending.clear()
+        self.restore_queued = True
         self.render()
         self.kick()
+
+    def restore_gamma(self):
+        if "gamma_curve" in self.state and "gamma_curve" in self.workbench.defaults:
+            self.change("gamma_curve", self.workbench.defaults["gamma_curve"])
+
+    def resolve_export_conflicts(self, conflicts):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("核对导出值与生效条件")
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(label("标定值或所选场景的生效条件有差异。请选择写入 JSON 的值。", wrap=True))
+        grid = QTableWidget(len(conflicts), 4)
+        grid.setHorizontalHeaderLabels(("参数／依赖", "方案一", "方案二", "导出选择"))
+        selectors = {}
+        for row, (key, item) in enumerate(conflicts.items()):
+            first, second = item.get("labels", ("上次确认", "板端最新"))
+            for col, value in enumerate((item["name"], f"{first} · {item['target']}", f"{second} · {item['live']}")):
+                cell = QTableWidgetItem(str(value))
+                cell.setFlags(cell.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                grid.setItem(row, col, cell)
+            selector = QComboBox()
+            selector.addItem(first, "target")
+            selector.addItem(second, "live")
+            grid.setCellWidget(row, 3, selector)
+            selectors[key] = selector
+        grid.resizeColumnsToContents()
+        layout.addWidget(grid)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        dialog.resize(720, 360)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            return {k: {**conflicts[k], "use": widget.currentData()} for k, widget in selectors.items()}
+        return None
 
     def save(self):
         path, _ = QFileDialog.getSaveFileName(
@@ -253,6 +299,7 @@ class Window(QMainWindow):
         )
         if path and self.state and self.session and not self.closing:
             target = Path(path)
+            self.export_decisions.clear()
             self.export_target = target if target.suffix else target.with_suffix(".json")
             self.workbench.set_status("正在确认改动并生成本机 IQ 文件…", "busy")
             self.render()
@@ -260,21 +307,24 @@ class Window(QMainWindow):
 
     def kick(self):
         if (self.session and self.operation is None and not self.closing and not self.flush.isActive()
-                and (self.pending or self.refresh_queued or self.export_target or self.scan_queued)):
+                and (self.pending or self.restore_queued or self.refresh_queued or self.export_target or self.scan_queued)):
             self.flush.start()
 
     def dispatch(self):
         # Merge slider edits and wait for readback before sending another request.
         if self.closing or self.session is None or self.operation is not None:
             return
-        if self.pending:
+        if self.restore_queued:
+            self.restore_queued = False
+            self.submit("restore", {"restore": True})
+        elif self.pending:
             self.sent, self.pending = self.pending, {}
             self.submit("set", {"set": self.sent})
         elif self.refresh_queued:
             self.refresh_queued = False
             self.submit("refresh", {"set": {}})
         elif self.export_target:
-            self.submit("export", {"export": True}, self.export_target)
+            self.submit("export", {"export": True, "decisions": self.export_decisions.copy()}, self.export_target)
         elif self.scan_queued:
             self.scan()
 

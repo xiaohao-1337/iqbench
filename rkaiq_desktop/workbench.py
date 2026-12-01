@@ -7,7 +7,7 @@ from PySide6.QtWidgets import (
 )
 
 from board.rkaiq_controls import (
-    AE_CONTROLS, COLORS, DETAIL_CONTROLS, EXPOSURE_FRAMES, EXPOSURE_IQ_CONTROLS, GAMMA, GRAY_CPSL,
+    AE_CONTROLS, AE_FLAGS, COLOR_SPACE, OPTICS, exposure_flag, COLORS, DETAIL_CONTROLS, EXPOSURE_FRAMES, EXPOSURE_IQ_CONTROLS, GAMMA, GRAY_CPSL,
     MANUAL_EXPOSURE, MODES, PARAMETERS, TONE_CONTROLS, WB_CCT, WB_GAIN, WB_MANUAL, WB_SCENE,
 )
 
@@ -57,7 +57,7 @@ class ParameterRow(QWidget):
         caption = label(spec.label, wrap=True)
         caption.setMinimumWidth(133)
         row.addWidget(caption)
-        self.example = button("看示例", lambda: self.example_requested.emit(key), "example")
+        self.example = button("看示例" if TOPICS[key].states else "参数说明", lambda: self.example_requested.emit(key), "example")
         self.example.setAccessibleName(f"看示例 · {spec.label}")
         self.example.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         row.addWidget(self.example)
@@ -123,10 +123,10 @@ class ParameterRow(QWidget):
         self.iq.setText(display_value(self.key, value))
         self.iq.setToolTip("IQ 文件基线")
 
-    def render(self, value, reason, pending):
-        if self.rendered == (value, reason, pending):
+    def render(self, value, reason, pending, notice=""):
+        if self.rendered == (value, reason, pending, notice):
             return
-        self.rendered = value, reason, pending
+        self.rendered = value, reason, pending, notice
         control, spec = self.control, self.spec
         dynamic = spec.step is not None and spec.minimum is None
         control.setEnabled(not reason)
@@ -152,10 +152,10 @@ class ParameterRow(QWidget):
                 control.setChecked(bool(value))
             control.setText(display_value(self.key, value))
         bounds = f"设备范围 {self.bounds[0]:.6g}–{self.bounds[1]:.6g}" if self.bounds is not None else ""
-        control.setToolTip(reason or ("正在等待设备确认" if pending else bounds))
+        control.setToolTip(reason or notice or ("正在等待设备确认" if pending else bounds))
         self.value.setToolTip(control.toolTip())
-        self.example.setToolTip(reason or "打开同场景效果对比 · F1")
-        self.hint.setText(TOPICS[self.key].hint + ("  " + reason if reason else ""))
+        self.example.setToolTip(reason or "打开参数说明 · F1")
+        self.hint.setText("  ".join(filter(None, (TOPICS[self.key].hint, reason, notice))))
 
 
 class Workbench(QWidget):
@@ -301,6 +301,10 @@ class Workbench(QWidget):
         self.group(balance, "通道增益", ("wb_r", "wb_gr", "wb_gb", "wb_b"))
         self.group(modules, "降噪与细节", DETAIL_CONTROLS)
         self.group(modules, "动态范围与校正", TONE_CONTROLS)
+        self.tone_readings = label("", "muted", wrap=True)
+        modules.addWidget(self.tone_readings)
+        self.group(modules, "镜头与对焦", OPTICS)
+        self.group(modules, "输出色彩空间", COLOR_SPACE)
         self.calibration = CalibrationEditor()
         self.calibration.changed.connect(self.changed)
         self.calibration.batch_changed.connect(self.batch_changed)
@@ -314,7 +318,7 @@ class Workbench(QWidget):
         for widget in self.calibration_controls:
             self.watch_topic(widget, "blc")
         self.calibration_links = {}
-        for key in (*DETAIL_CONTROLS, *TONE_CONTROLS):
+        for key in (*DETAIL_CONTROLS, *TONE_CONTROLS, "csm"):
             row = self.rows[key]
             link = button("标定表", lambda key=key: self.show_calibration(key), "example")
             link.setVisible(False)
@@ -448,7 +452,14 @@ class Workbench(QWidget):
         available = {sheet["topic"] for sheet in sheets}
         for key, link in self.calibration_links.items():
             link.setVisible(key in available)
-        self.set_exposure(reply.get("ranges", {}), reply.get("work_mode"))
+        self.calibration.optics = reply.get("optics", {})
+        self.set_runtime(reply.get("runtime", {}))
+        focus = self.rows["af_position"]
+        low, high = self.calibration.optics.get("focus_range", (0, 64))
+        with QSignalBlocker(focus.control):
+            focus.control.setRange(low, high)
+        focus.rendered = None
+        self.set_exposure(reply.get("ranges", {}), reply.get("work_mode"), reply.get("actual_exposure", {}))
         for key, widget in self.metadata.items():
             widget.setText(host if key == "host" else reply.get(key) or "未确认")
             widget.setToolTip(widget.text())
@@ -466,14 +477,29 @@ class Workbench(QWidget):
             self.pages.setCurrentIndex(PAGES.index("IQ 默认值") if "offline" in reply else 0)
         self.navigation.button(self.pages.currentIndex()).setChecked(True)
 
-    def set_exposure(self, ranges, mode):
+    def set_runtime(self, runtime):
+        self.calibration.runtime = runtime
+        self.tone_readings.setText(f"运行时力度（只读） · 去雾 {runtime.get('dehaze_strength', '未知')} / "
+                                   f"增强 {runtime.get('enhance_strength', '未知')}；IQ 曲线可在标定表中调整。")
+        limit = runtime.get("ldch_max")
+        row = self.rows["ldch_level"]
+        with QSignalBlocker(row.control):
+            row.control.setMaximum(limit if type(limit) is int and 0 <= limit <= 255 else 255)
+        row.rendered = None
+
+    def set_exposure(self, ranges, mode, actual=None):
         self.work_mode = mode
         frames = EXPOSURE_FRAMES.get(mode, 0)
         name = "线性" if frames == 1 else f"HDR{frames}" if frames else "未确认"
-        self.exposure_note.setText(f"设备工作模式 · {name}。"
+        readings = [f"{PARAMETERS[key].label} {value:.6g}" if key in PARAMETERS else f"平均亮度 {value:.5g}"
+                    for key, value in (actual or {}).items()]
+        self.exposure_note.setText(f"设备工作模式 · {name}。实际曝光（回读时） · {' / '.join(readings) or '未知'}。"
                                    + ("滑块使用设备回报的范围。" if ranges else "设备未提供可用的手动曝光范围。"))
         for key in AE_CONTROLS.keys() - {"ae_mode"}:
             row = self.rows[key]
+            if key in AE_FLAGS:
+                row.setVisible(frames > 0 and (frames > 1) == key.startswith("hdr"))
+                continue
             row.bounds = ranges.get(key)
             row.rendered = None
             row.setVisible(key in ranges or (not key.startswith("hdr") and frames < 2))
@@ -491,7 +517,18 @@ class Workbench(QWidget):
         conditions = {}
         if not manual_ae:
             conditions.update(dict.fromkeys(AE_CONTROLS.keys() - {"ae_mode"}, "需切换至手动曝光。"))
+        frames = EXPOSURE_FRAMES.get(self.work_mode, 0)
+        for key in ("ae_ev", "hdr_ev"):
+            self.rows[key].setVisible(not frames or (key == "ae_ev") == (frames == 1))
+            if not frames or (key == "ae_ev") != (frames == 1):
+                conditions[key] = "当前帧模式不使用此曝光分支。"
         if manual_ae:
+            for key in AE_CONTROLS.keys() - AE_FLAGS.keys() - {"ae_mode"}:
+                flag = exposure_flag(key)
+                if flag not in state:
+                    conditions[key] = "当前设备未提供固定分量使能读数。"
+                elif not state[flag]:
+                    conditions[key] = "需先启用" + AE_FLAGS[flag].label + "。"
             conditions.update(dict.fromkeys(EXPOSURE_IQ_CONTROLS, "需切换至自动曝光。"))
         elif not state.get("ae_flicker"):
             conditions["ae_flicker_hz"] = "需先开启防频闪。"
@@ -501,6 +538,37 @@ class Workbench(QWidget):
                 conditions[key] = "需选择手动白平衡和「" + display_value("wb_manual", mode) + "」。"
         if wb_mode is None:
             conditions["wb_manual"] = "需启用手动白平衡并取得手动方式读数。"
+        notices = {}
+
+        def preset(keys, parent, label):
+            if state.get(parent) is False:
+                notices.update(dict.fromkeys(keys, f"仅预置；开启{label}后生效。"))
+
+        preset(COLORS, "enable", "色彩处理")
+        preset(("gamma_curve", "gamma_offset"), "gamma_enable", "Gamma")
+        preset(("dehaze_filter", "enhance"), "dehaze", "去雾／增强模块")
+        preset(("dpcc_single", "dpcc_double", "dpcc_triple"), "dpcc_fast", "快速模式")
+        preset(("dpcc_fast", "dpcc_single", "dpcc_double", "dpcc_triple"), "dpcc", "坏点校正")
+        preset(("ldch_level",), "ldch", "水平畸变校正")
+        if state.get("csm_full") is True:
+            conditions["csm_full"] = "ISP30 要求全范围转换；有限范围输出由 CGC 设置。"
+        if state.get("csm") != MANUAL_EXPOSURE:
+            notices.update(dict.fromkeys(("csm_c", "csm_y"), "仅预置；CSM 手动模式使用此偏移。"))
+        if state.get("cgc") != MANUAL_EXPOSURE:
+            notices.update(dict.fromkeys(("cgc_limit", "cgc_ratio"), "仅预置；CGC 手动模式使用此参数。"))
+        else:
+            preset(("cgc_ratio",), "cgc_limit", "有限范围输出")
+        for key in OPTICS:
+            if key == "af_position" and state.get("af_mode") != "CalibDbV2_AFMODE_FIXED":
+                conditions[key] = "需选择固定焦点模式。"
+            elif key.startswith("af_") and key not in ("af_mode", "af_position"):
+                mode = state.get("af_mode")
+                if not mode or mode.endswith(("_FIXED", "_INFINITY", "_MACRO", "_EDOF")):
+                    notices[key] = "仅预置；自动搜索时使用对焦窗口。"
+                elif ("video_" in key) != mode.endswith("_CONT_VIDEO"):
+                    notices[key] = "当前 AF 模式使用另一组窗口。"
+        for key in ("ae_ev", "hdr_ev"):
+            notices[key] = "指南参考 −200% 至 +200%，ISP30 标定字段范围 −500% 至 +500%。请按设备回读和亮度核对。"
         self.readings = state
         self.calibration.render(state, targets, editable)
         for key in (*self.rows, "gamma_curve"):
@@ -509,17 +577,17 @@ class Workbench(QWidget):
                 reason = "当前节点未提供此项读数。"
             elif not editable:
                 reason = "当前会话暂不可编辑。"
-            elif not reason and key in AE_CONTROLS and key != "ae_mode":
+            elif not reason and key in AE_CONTROLS and key not in AE_FLAGS and key != "ae_mode":
                 bounds = self.rows[key].bounds
                 if not bounds or bounds[0] >= bounds[1]:
                     reason = "设备未提供可调范围。"
             self.reasons[key] = reason
         for key, row in self.rows.items():
-            row.render(targets.get(key, state.get(key)), self.reasons[key], key in targets)
-        self.gamma_hint.setText(TOPICS["gamma_curve"].hint + "  " + self.reasons["gamma_curve"])
+            row.render(targets.get(key, state.get(key)), self.reasons[key], key in targets, notices.get(key, ""))
+        self.gamma_hint.setText(TOPICS["gamma_curve"].hint + "  " + (self.reasons["gamma_curve"] or notices.get("gamma_curve", "")))
         self.update_targets(targets)
         self.gamma_plot.render_curves(targets.get("gamma_curve", state.get("gamma_curve")),
                                       self.defaults.get("gamma_curve"), editable and "gamma_curve" in state)
-        self.gamma_reset.setEnabled(editable and any(key in self.defaults and key in state for key in (*GAMMA, "gamma_curve")))
+        self.gamma_reset.setEnabled(editable and "gamma_curve" in self.defaults and "gamma_curve" in state)
         for widget in (self.refresh, self.restore, self.save):
             widget.setEnabled(editable)

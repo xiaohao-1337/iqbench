@@ -67,6 +67,25 @@ class CalibrationTests(unittest.TestCase):
         self.assertFalse(self.writes)
         self.assertFalse(self.session.edited)
 
+    def test_export_conflicts_are_per_cell_and_revalidated(self):
+        other = "cal0/1/3"
+        bridge.update_live(self.session, {self.cell: 258.25, other: 259})
+        data = self.live["ablc_calib"]["BlcTuningPara"]["BLC_Data"]["B_Channel"]
+        data[0] = 300
+        with self.assertRaises(bridge.ExportConflicts) as raised:
+            bridge.export_iq(self.session)
+        entry = raised.exception.conflicts[self.cell]
+        self.assertEqual((entry["target"], entry["live"]), (258.25, 300))
+        for use in ("target", "live"):
+            decision = {self.cell: {**entry, "use": use}}
+            result = bridge.export_iq(self.session, decision)
+            patch_scene = result["main_scene"][0]["sub_scene"][1]["scene_isp30"]
+            self.assertEqual(patch_scene["ablc_calib"]["BlcTuningPara"]["BLC_Data"]["B_Channel"],
+                             [entry[use], 259])
+        data[0] = 301
+        with self.assertRaises(bridge.ExportConflicts):
+            bridge.export_iq(self.session, decision)
+
     def test_profile_identity_and_shape_mismatch(self):
         profile = {"SNR_Mode": "LSNR", "Sensor_Mode": "lcg", "Tuning_ISO": [{"iso": 50, "sharp_ratio": 1.2}]}
         cal = Calibration({"sharp_v4": {"TuningPara": {"Setting": [profile]}}})

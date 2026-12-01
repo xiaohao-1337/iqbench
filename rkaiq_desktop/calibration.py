@@ -6,6 +6,8 @@ from PySide6.QtWidgets import (
     QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
+from board.rkaiq_controls import MANUAL_EXPOSURE, PARAMETERS
+
 from .calibration_curve import CalibrationCurve, drag_value
 from .lut_curve import LutEditor
 from .widgets import Combo, Slider, button, label
@@ -24,6 +26,8 @@ class CalibrationEditor(QWidget):
     def __init__(self):
         super().__init__()
         self.sheet = None
+        self.runtime = {}
+        self.optics = {}
         self.defaults = {}
         self.state = {}
         self.targets = {}
@@ -217,12 +221,60 @@ class CalibrationEditor(QWidget):
             self.last_display = (key, target)
         status = (f"待回读 {display(self.targets[key])}" if key in self.targets else
                   "当前节点未提供匹配的表或有效读数" if live is None else "")
-        if self.state.get(self.sheet["topic"]) is False:
-            status += "  模块开关已关闭，表值可预置"
+        status += "  " + self.participation(row, col)
         self.detail.setText(f"{self.sheet['axis']} {self.sheet['rows'][row]} · {name}     "
                             f"设备 {display(live)}     IQ 基线 {display(self.defaults.get(key))}     "
                             f"范围 {display(low)}–{display(high)}  {status}")
         self.refresh_curve()
+
+    def participation(self, row, col):
+        sheet, ctx = self.sheet, self.runtime
+        topic = sheet["topic"]
+        dependencies = [topic]
+        if topic == "dpcc":
+            dependencies += ["dpcc_fast", ("dpcc_single", "dpcc_double", "dpcc_triple")[col]]
+        if topic in ("dehaze_filter", "enhance"):
+            dependencies.append("dehaze")
+        disabled = [PARAMETERS[k].label for k in dependencies if self.state.get(k) is False and k in PARAMETERS]
+        if disabled:
+            return "仅预置 · 已关闭：" + "、".join(disabled)
+        if topic == "csm":
+            mode = ctx.get("csm_mode")
+            if mode == MANUAL_EXPOSURE:
+                return "运行时 CSM 为手动模式 · 请对照输出色卡核对矩阵"
+            if mode == "RK_AIQ_OP_MODE_AUTO":
+                return "仅预置 · 运行时 CSM 为自动模式"
+            return f"IQ 模式 {self.state.get('csm', '未知')} · 运行时 CSM 模式未确认"
+        if topic == "ccm":
+            names = [str(ctx[k]) for k in ("ccm1", "ccm2") if ctx.get(k)]
+            return f"回读模式 {ctx.get('ccm_mode', '未知')} · 当前矩阵 {' / '.join(dict.fromkeys(names)) or '未知'}"
+        if topic == "lut3d":
+            return f"回读模式 {ctx.get('lut_mode', '未知')} · 当前光源表及混合强度未确认"
+        if topic == "lsc":
+            profile = sheet.get("profile", {})
+            return (f"镜头 {self.optics.get('lens', '未知')} · 传感器 {self.optics.get('resolution', '未知')} · "
+                    f"编辑 {profile.get('resolution', '未知')} / {profile.get('illumination', '未知')} · 活动光源表未确认")
+        if topic == "drc":
+            values = (("增益", "drc_gain"), ("高光", "highlight"), ("局部权重", "local_weight"))
+            readings = " / ".join(f"{label} {ctx.get(key, '未知')}" for label, key in values)
+            return f"运行值 {readings} · 本组 IQ／API 控制来源未确认"
+        if topic in ("dehaze_filter", "enhance"):
+            return f"运行时去雾力度 {ctx.get('dehaze_strength', '未知')} · 增强力度 {ctx.get('enhance_strength', '未知')}；此处编辑 IQ 标定"
+        if sheet["axis"].startswith("ISO"):
+            iso = ctx.get("iso")
+            if not isinstance(iso, (int, float)) or iso <= 0:
+                return "当前 ISO 与活动配置未知"
+            if sheet["axis"] == "ISO":
+                axis, selected = sheet["rows"], sheet["rows"][row]
+            else:
+                groups = sheet["curve"]["groups"]
+                axis = [float(g["label"].split()[-1]) for g in groups]
+                selected = axis[row // 16]
+            lo = max((x for x in axis if x <= iso), default=min(axis))
+            hi = min((x for x in axis if x >= iso), default=max(axis))
+            relation = "所选节点在当前区间" if selected in (lo, hi) else "所选节点供其他 ISO 使用"
+            return f"回读 ISO {iso:g} · 本表对应节点 {lo:g} / {hi:g} · {relation}；当前配置是否选中未确认"
+        return "当前活动配置未确认"
 
     def sync_slider(self, value):
         low, high = self.value.minimum(), self.value.maximum()

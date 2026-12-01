@@ -63,7 +63,8 @@ class Sheet:
     def metadata(self, key):
         return dict(id=key, name=self.name, topic=self.topic, note=self.note, axis=self.axis,
                     rows=self.labels, columns=[list(col[1:]) for col in self.columns],
-                    curve=self.curve_metadata())
+                    profile={p[0]: value for p, value in self.identity.items()
+                             if len(p) == 1 and isinstance(value, str)}, curve=self.curve_metadata())
 
     def curve_metadata(self):
         # Each group addresses consecutive rows of this sheet only. Supply actual
@@ -96,11 +97,22 @@ PARALLEL = (
      (Column("globalStrength", "校正强度", 0, 2),)),
     ("adpcc_calib/DpccTuningPara/Fast_Mode/Fast_Data", "DPCC · 快速模式等级", "dpcc",
      "各列分别针对单、双、三像素坏点。配合快速模式使用，同时检查真实的小亮点。", "ISO",
-     tuple(Column(field, name, 1, 10, 0) for field, name in
+     tuple(Column(field, name, 0, 10, 0) for field, name in
            (("Single_level", "单点"), ("Double_level", "双点"), ("Triple_level", "三点")))),
+    ("debayer/param/array", "去马赛克 · 插值", "debayer", "自动模式按 ISO 取值。", "ISO",
+     (Column("sharp_strength", "插值锐度", 0, 255, 0), Column("debayer_hf_offset", "高频偏移", 0, 255, 0))),
+    ("adrc_calib_v11/DrcTuningPara/HiLight", "DRC · 高光", "drc", "高光组采用 IQ 配置时生效。", "CtrlData",
+     (Column("Strength", "高光强度", 0, 1),)),
+    ("adrc_calib_v11/DrcTuningPara/LocalSetting/LocalData", "DRC · 局部对比", "drc",
+     "局部对比组采用 IQ 配置时生效。", "CtrlData",
+     tuple(Column(field, label, 0, 1) for field, label in (("LocalWeit", "局部权重"),
+           ("GlobalContrast", "全局对比"), ("LoLitContrast", "暗部对比")))),
     ("adrc_calib_v11/DrcTuningPara/DrcGain", "DRC · 动态范围增益", "drc",
      "按控制点调整动态范围增益，再检查阴影、高光和局部对比。", "CtrlData",
      (Column("DrcGain", "增益", 1, 8), Column("Alpha", "Alpha", 0, 1), Column("Clip", "Clip", 0, 64))),
+    ("adehaze_calib_v11/DehazeTuningPara/dehaze_setting/DehazeData", "去雾 · 透射率与权重", "dehaze_filter",
+     "环境控制点的 IQ 系数。使用去雾子功能时检查远景和天空。", "CtrlData",
+     (Column("cfg_wt", "去雾权重", 0, 1), Column("cfg_tmax", "透射率", 0, 1))),
     ("adehaze_calib_v11/DehazeTuningPara/enhance_setting/EnhanceData", "去雾 · 增强强度", "enhance",
      "分别改变对比和色彩增强。结合父模块与增强开关，比较远景层次和天空噪声。", "CtrlData",
      (Column("enhance_value", "增强强度", 1, 16), Column("enhance_chroma", "色彩增强", 1, 16))),
@@ -129,6 +141,8 @@ def sheets(scene):
         if not isinstance(node, dict) or not isinstance(node.get(axis), list):
             continue
         labels = node[axis]
+        if topic == "debayer" and len(labels) != 9:
+            continue
         if not labels or not all(type(v) in (int, float) for v in labels):
             continue
         if not all(isinstance(node.get(c.field), list) and len(node[c.field]) == len(labels) for c in columns):
@@ -181,6 +195,13 @@ def sheets(scene):
             yield Sheet(f"/{path}/{i}", f"{name}噪声模型 · {node['SNR_Mode']} / {node['Sensor_Mode']}",
                         topic, "σ 描述该 ISO 和亮度下的噪声幅度，建议用多帧 RAW 实测。时域表第二组亮度坐标对应低频和高频 σ。",
                         "ISO · 亮度", labels, columns, rows, identity, lengths, node)
+
+    csm = lookup(scene, "csm/TuningPara")
+    if array_sizes(csm, {"coeff": 9}):
+        columns = tuple(Column("coeff", "输入 "+ch, -2, 1.992) for ch in "RGB")
+        rows = [[("coeff", 3*r+c) for c in range(3)] for r in range(3)]
+        yield Sheet("/csm/TuningPara", "CSM · 转换矩阵", "csm", "手动模式使用这组 RGB 到 YUV 系数。",
+                    "输出", list("YUV"), columns, rows, {}, {("coeff",): 9}, csm)
 
     path = "ccm_calib/TuningPara/matrixAll"
     for i, node in profiles(scene, path, ("name", "illumination")):

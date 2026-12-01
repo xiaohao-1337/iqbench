@@ -114,5 +114,10 @@ for frame in range(1, 4):
         )
 
 
+for key, spec in PARAMETERS.items():
+    if spec.hint and key not in TOPICS:
+        TOPICS[key] = Topic(spec.hint, (), "", "", "")
+
+
 def title(key):
     return "整体 Gamma 曲线" if key == "gamma_curve" else PARAMETERS[key].label

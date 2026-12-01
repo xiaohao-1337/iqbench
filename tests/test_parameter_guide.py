@@ -38,7 +38,7 @@ class GuideTests(unittest.TestCase):
         self.session = self.window.session = Mock()
         self.window.host = "test"
         self.state = {"gamma_curve": list(GAMMA_X), "ae_mode": "RK_AIQ_OP_MODE_AUTO",
-                      "ae_time": 2., "brightness": 128, "contrast": 128, "saturation": 128,
+                      "ae_time": 2., "ae_fix_time": True, "brightness": 128, "contrast": 128, "saturation": 128,
                       "sharp": True, "ae_flicker": False, "wb_mode": "CALIB_WB_MODE_AUTO"}
         self.window.open_selection(dict(state=self.state, defaults=self.state.copy(), iq_file="test.json",
                                         ranges={"ae_time": [1, 20]}, work_mode="RK_AIQ_WORKING_MODE_NORMAL"))
@@ -59,6 +59,10 @@ class GuideTests(unittest.TestCase):
                 entry.click()
                 guide = self.wb.guide
                 self.assertEqual(guide.key, key)
+                if not topic.states:
+                    self.assertEqual(guide.intro.text(), PARAMETERS[key].hint)
+                    self.assertFalse(guide.figure_heading.isVisible())
+                    continue
                 self.assertEqual(guide.atlas.width(), FRAME.width()*len(topic.states))
                 self.assertEqual(guide.atlas.height(), FRAME.height()*guide.frames)
                 base = guide.plates[0].frame.toImage()
@@ -68,6 +72,48 @@ class GuideTests(unittest.TestCase):
         self.assertEqual(self.window.pending, {})
         self.window.dispatch()
         self.session.submit.assert_not_called()
+
+    def test_gamma_reset_only_queues_curve_and_bypass_allows_presets(self):
+        self.window.state.update(gamma_enable=False, gamma_offset=40, enable=False)
+        self.wb.defaults.update(gamma_enable=True, gamma_offset=0)
+        self.window.render()
+        self.assertIn("仅预置", self.wb.gamma_hint.text())
+        self.assertIn("仅预置", self.wb.rows["brightness"].control.toolTip())
+        self.assertTrue(self.wb.rows["brightness"].control.isEnabled())
+        self.wb.gamma_reset.click()
+        self.assertEqual(self.window.pending, {"gamma_curve": list(GAMMA_X)})
+
+    def test_refresh_lens_limit_does_not_write_clamped_slider(self):
+        self.window.state["ldch_level"] = 200
+        self.window.render()
+        self.wb.set_runtime({"ldch_max": 100})
+        self.assertEqual(self.window.pending, {})
+        self.assertEqual(self.wb.rows["ldch_level"].control.maximum(), 100)
+
+    def test_export_conflict_confirmation_retries_before_saving(self):
+        from pathlib import Path
+        target = Path("export.json")
+        self.window.operation = "export"
+        self.window.export_target = target
+        details = {"cal0/0/1": {"name": "锐化", "target": 2, "live": 3}}
+        reply = {"cal0/0/1": {"target": 2, "live": 3, "use": "target"}}
+        with patch.object(self.window, "resolve_export_conflicts", return_value=reply):
+            self.window.receive("export", {"conflicts": details})
+        self.window.dispatch()
+        self.session.submit.assert_called_once_with("export", {"export": True, "decisions": reply}, target)
+        with patch.object(self.window, "resolve_export_conflicts", return_value=None):
+            self.window.receive("export", {"conflicts": details})
+        self.assertIsNone(self.window.export_target)
+
+    def test_half_manual_shutter_and_actual_readout(self):
+        self.window.state.update(ae_mode=MANUAL_EXPOSURE, ae_gain=3, ae_fix_gain=False, ae_fix_time=True)
+        self.wb.set_exposure({"ae_time": (1, 20), "ae_gain": (1, 10)}, "RK_AIQ_WORKING_MODE_NORMAL",
+                             {"ae_time": 5, "ae_gain": 4.5})
+        self.window.render()
+        self.assertTrue(self.wb.rows["ae_time"].control.isEnabled())
+        self.assertFalse(self.wb.rows["ae_gain"].control.isEnabled())
+        self.assertIn("4.5", self.wb.exposure_note.text())
+        self.assertIn("3", self.wb.rows["ae_gain"].value.text())
 
     def test_follow_f1_pin_and_synchronized_playback(self):
         self.wb.open_guide("brightness")

@@ -3,7 +3,6 @@ __pycache__/
 *.py[cod]
 build/
 dist/
-/AGENTS.md
 /device.local.json
 /camera_engine_rkaiq/
 /output/

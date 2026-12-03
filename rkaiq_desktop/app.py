@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import sys
+from datetime import datetime
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QFont
@@ -13,6 +14,7 @@ from PySide6.QtWidgets import (
 from board.rkaiq_controls import AE_CONTROLS
 
 from .connection import ConnectionPage, STEPS
+from .comparison import Shot, save_png
 from .session import SshSession, validate_login
 from .theme import STYLE
 from .widgets import box, button, label
@@ -46,6 +48,8 @@ class Window(QMainWindow):
         self.export_target = None
         self.export_decisions = {}
         self.restore_queued = False
+        self.reference_target = None
+        self.capture_queued = False
         self.selection = None
         self.flush = QTimer(self)
         self.flush.setSingleShot(True)
@@ -90,6 +94,9 @@ class Window(QMainWindow):
         self.workbench.scan_requested.connect(self.queue_scan)
         self.workbench.disconnect_requested.connect(self.disconnect)
         self.workbench.quit_requested.connect(self.close)
+        self.workbench.comparison.reference_requested.connect(self.save_reference)
+        self.workbench.comparison.retake_requested.connect(self.queue_capture)
+        self.workbench.compare.toggled.connect(self.toggle_comparison)
 
     def login(self, host, user, password):
         if self.session:
@@ -126,6 +133,10 @@ class Window(QMainWindow):
             self.submit("select", message)
 
     def reset_tuning(self):
+        self.reference_target = None
+        self.capture_queued = False
+        self.workbench.compare.setChecked(False)
+        self.workbench.comparison.reset()
         self.workbench.clear_guide_context()
         self.flush.stop()
         self.state.clear()
@@ -162,6 +173,8 @@ class Window(QMainWindow):
             self.connection.show_nodes(reply.get("nodes", []), reply.get("error", ""))
         elif operation == "select":
             self.open_selection(reply)
+        elif operation in ("reference","capture"):
+            self.finish_capture(operation, reply)
         else:
             self.finish_tuning(operation, reply)
         self.kick()
@@ -200,11 +213,15 @@ class Window(QMainWindow):
                 self.submit("resync", {"set": {}})
         elif operation == "export":
             self.workbench.set_status(f'已保存到本机 · {reply["saved"]}', "ok")
+        elif operation == "restore":
+            self.workbench.set_status("已恢复打开调参时的原配置，设备回读通过。", "ok")
         elif operation != "resync" and self.export_target is None:
             if self.pending:
                 self.workbench.set_status("正在应用调参改动…", "busy")
             else:
                 self.workbench.set_status("设备已回读 · 参数已同步", "ok")
+        if operation in ("set", "restore", "resync") and error is None:
+            self.queue_capture()
 
     def open_selection(self, reply):
         if "error" in reply:
@@ -234,6 +251,7 @@ class Window(QMainWindow):
 
     def change_many(self, changes):
         if (self.session and not self.closing and self.export_target is None
+                and self.reference_target is None and not self.restore_queued and self.operation != "restore"
                 and changes and changes.keys() <= self.state.keys()):
             if not self.pending:
                 self.workbench.set_status("正在应用调参改动…", "busy")
@@ -241,12 +259,70 @@ class Window(QMainWindow):
                 if changes.get(key) and other in self.state and other not in changes:
                     self.pending[other] = False
             self.pending.update(changes)
+            if self.workbench.compare.isChecked() and self.workbench.comparison.path:
+                self.workbench.comparison.captions[1].setText("当前帧 · 等待参数回读")
             self.workbench.update_targets({**self.sent, **self.pending})
             self.kick()
 
     def render(self):
+        editable = bool(self.state) and not self.closing and self.export_target is None
+        editing = editable and self.reference_target is None and not self.restore_queued and self.operation != "restore"
         self.workbench.render(self.state, {**self.sent, **self.pending},
-                              bool(self.state) and not self.closing and self.export_target is None)
+                              editing)
+        self.workbench.comparison.actions(editing)
+
+    def save_reference(self):
+        if self.reference_target or not self.state:
+            return
+        name = datetime.now().strftime("IQBench-%Y%m%d-%H%M%S.png")
+        path, _ = QFileDialog.getSaveFileName(self, "保存实拍基准帧到本机", name, "PNG 图像 (*.png)")
+        if path and self.session and not self.closing and self.selection:
+            if Path(path).suffix.lower() not in ("", ".png"):
+                self.workbench.comparison.note.setText("请用 .png 扩展名保存无损基准帧。")
+                return
+            self.reference_target = Path(path)
+            if not self.reference_target.suffix:
+                self.reference_target = self.reference_target.with_suffix(".png")
+            self.capture_queued = False
+            self.workbench.comparison.note.setText("正在等待参数回读并拍摄基准帧…")
+            self.render()
+            self.kick()
+
+    def toggle_comparison(self, visible):
+        if visible:
+            self.queue_capture()
+        else:
+            self.capture_queued = False
+
+    def queue_capture(self):
+        panel = self.workbench.comparison
+        if self.workbench.compare.isChecked() and panel.path and self.reference_target is None:
+            self.capture_queued = True
+            panel.captions[1].setText("当前帧 · 等待更新")
+            self.kick()
+
+    def finish_capture(self, operation, reply):
+        panel = self.workbench.comparison
+        path = self.reference_target if operation == "reference" else None
+        if operation == "reference":
+            self.reference_target = None
+        try:
+            if "error" in reply:
+                raise ValueError(reply["error"])
+            if operation == "capture" and (self.pending or self.restore_queued or self.reference_target or self.capture_queued):
+                return
+            shot, png = Shot.read(reply["frame"])
+            if path is not None:
+                save_png(path, png)
+            panel.show_shot(shot, path)
+            if path is not None:
+                self.workbench.set_status(f"基准帧已保存 · {path}", "ok")
+        except (KeyError, OSError, ValueError) as error:
+            if operation == "capture":
+                panel.captions[1].setText("当前帧 · 拍摄失败")
+            panel.note.setText(str(error))
+        finally:
+            self.render()
 
     def refresh(self):
         self.refresh_queued = True
@@ -255,6 +331,7 @@ class Window(QMainWindow):
     def restore(self):
         self.pending.clear()
         self.restore_queued = True
+        self.capture_queued = False
         self.render()
         self.kick()
 
@@ -307,7 +384,8 @@ class Window(QMainWindow):
 
     def kick(self):
         if (self.session and self.operation is None and not self.closing and not self.flush.isActive()
-                and (self.pending or self.restore_queued or self.refresh_queued or self.export_target or self.scan_queued)):
+                and (self.pending or self.restore_queued or self.refresh_queued or self.export_target or self.scan_queued
+                     or self.reference_target or self.capture_queued)):
             self.flush.start()
 
     def dispatch(self):
@@ -327,6 +405,11 @@ class Window(QMainWindow):
             self.submit("export", {"export": True, "decisions": self.export_decisions.copy()}, self.export_target)
         elif self.scan_queued:
             self.scan()
+        elif self.reference_target:
+            self.submit("reference", {"capture": True})
+        elif self.capture_queued:
+            self.capture_queued = False
+            self.submit("capture", {"capture": True})
 
     def disconnect(self):
         if self.session and not self.closing:

@@ -13,6 +13,7 @@ from board.rkaiq_controls import (
 
 from .theme import update_style
 from .calibration import CalibrationEditor
+from .comparison import Comparison
 from .guide import GuideWindow
 from .guide_topics import TOPICS
 from .widgets import Combo, GammaPlot, Slider, box, button, label
@@ -230,6 +231,9 @@ class Workbench(QWidget):
             self.metadata[key] = field
         context_body.addLayout(fields)
         content.addWidget(context)
+        self.comparison = Comparison()
+        self.comparison.hide()
+        content.addWidget(self.comparison)
         content.addWidget(self.pages, 1)
         self.build_pages()
         self.set_hints(self.show_hints.isChecked())
@@ -241,15 +245,28 @@ class Workbench(QWidget):
         footer_body.addWidget(self.status)
         actions = QHBoxLayout()
         self.refresh = button("刷新读数", self.refresh_requested.emit)
-        self.restore = button("恢复连接时的值", self.restore_requested.emit)
+        self.restore = button("恢复原配置", self.restore_requested.emit)
+        self.restore.setToolTip("一次恢复打开本次调参时的全部参数，包括曝光、白平衡和标定表。")
+        self.compare = QPushButton("实拍对比")
+        self.compare.setCheckable(True)
+        self.compare.toggled.connect(context.setHidden)
+        self.compare.toggled.connect(self.comparison.setVisible)
+        self.comparison.jump_requested.connect(self.jump_to_control)
         self.save = button("导出 IQ 到本机", self.save_requested.emit, "primary")
         actions.addWidget(self.refresh)
+        actions.addWidget(self.compare)
         actions.addWidget(self.restore)
         actions.addStretch()
         actions.addWidget(button("退出", self.quit_requested.emit))
         actions.addWidget(self.save)
         footer_body.addLayout(actions)
         outer.addWidget(footer)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        height = max(84, min(230, round((self.height() - 245) * .39)))
+        for view in self.comparison.views:
+            view.setFixedHeight(height)
 
     def build_pages(self):
         layouts = []
@@ -268,7 +285,7 @@ class Workbench(QWidget):
             layouts.append(layout)
         basic, gamma, exposure, balance, modules, calibration, defaults = layouts
         self.group(basic, "图像模式", MODES)
-        self.group(basic, "色彩参数", COLORS, "先固定机位，小幅调整一项，对照采集窗口。右列是 IQ 基线；可用下方按钮恢复连接时的值。")
+        self.group(basic, "色彩参数", COLORS, "点「实拍对比」保存基准，再小幅调整一项。右列显示 IQ 默认值。")
 
         gamma_card, gamma_body = box(self)
         gamma_tools = QHBoxLayout()
@@ -354,6 +371,15 @@ class Workbench(QWidget):
                 selector.setCurrentIndex(i)
                 self.calibration.grid.setFocus()
                 return
+
+    def jump_to_control(self, topic):
+        if topic == "wb_mode":
+            self.navigation.button(PAGES.index("白平衡")).click()
+        elif topic in self.table_topics:
+            self.show_calibration(topic)
+        else:
+            page = "Gamma 曲线" if topic == "gamma_curve" else "ISP 模块"
+            self.navigation.button(PAGES.index(page)).click()
 
     def group(self, parent, title, keys, note=""):
         card, layout = box(self, margins=(12, 10, 12, 10), spacing=4)
@@ -457,6 +483,16 @@ class Workbench(QWidget):
         sheets = reply.get("calibration", [])
         self.calibration.set_catalog(sheets, self.defaults, reply.get("lut_issues", ()))
         available = {sheet["topic"] for sheet in sheets}
+        self.table_topics = available
+        self.compare.setChecked(False)
+        self.comparison.reset(reply.get("offline") or reply.get("preview_issue",""))
+        jump = self.comparison.jump
+        jump.clear()
+        jump.addItem("跳到调节项")
+        for topic, name in (("wb_mode","白平衡"),("cnr","色度降噪"),("ynr","亮度降噪"),
+                            ("bayer3d","时域降噪"),("sharp","锐化"),("gamma_curve","Gamma")):
+            if topic in available or topic in reply["state"]:
+                jump.addItem(name, topic)
         for key, link in self.calibration_links.items():
             link.setVisible(key in available)
         self.calibration.optics = reply.get("optics", {})

@@ -68,6 +68,7 @@ def routes(media):
         identity = SENSOR.match(sensor)
         owner_nodes = {nodes[name] for name in (ISP, "rkisp-statistics", "rkisp-input-params") if name in nodes}
         yield {"video": nodes[MAINPATH], "media": path, "sensor": sensor,
+               "preview_node": nodes.get("rkisp_selfpath") if (ISP, 0) in incoming.get("rkisp_selfpath", ()) else None,
                "stats_node": nodes.get("rkisp-statistics"),
                "sensor_node": sensor_node, "owner_nodes": owner_nodes,
                "camera_id": int(identity[2]) if identity and identity[2] is not None else None}

@@ -13,6 +13,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 
 import rkaiq_newstruct as isp39
+import rkaiq_preview as preview
 from rkaiq_calibration import Calibration, same as same_calibration
 from rkaiq_controls import (
     AE_CONTROLS, AE_FLAGS, AE_GROUPS, exposure_flag, COLORS, CPROC, EXPOSURE, EXPOSURE_FRAMES, EXPOSURE_INFO,
@@ -949,7 +950,7 @@ def select_node(video, media, sensor, filename, scene_name=None, scene_lookup=Fa
             api.close()
         return {**reply, "offline": "所选 RKAIQ 会话没有可读回的调参项"}, None
     session = TuningSession(path, iq, defaults, reference, position, pid, listener, route, live["state"].copy(), calibration, api=api)
-    return {**reply, **live}, session
+    return {**reply, **live, "preview_issue": preview.availability(route)}, session
 
 
 def main():
@@ -982,6 +983,8 @@ def main():
                     reply = {"error": "所选节点的 3A 会话已变化，请重新扫描", "reselect": True}
                 elif message == {"restore": True}:
                     reply = restore_initial(selected)
+                elif message == {"capture": True}:
+                    reply = {"frame": preview.capture(selected.route)}
                 elif message.get("export") is True:
                     reply = {"iq": export_iq(selected, message.get("decisions"))}
                 else:

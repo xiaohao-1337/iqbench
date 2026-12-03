@@ -30,7 +30,7 @@ def read_exact(connection, count):
     while len(data) < count:
         chunk = connection.recv(count - len(data))
         if not chunk:
-            raise OSError("RKAIQ closed the socket before sending a complete reply")
+            raise ConnectionError("RKAIQ closed the socket before sending a complete reply")
         data.extend(chunk)
     return data
 

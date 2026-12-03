@@ -32,6 +32,7 @@ class CalibrationEditor(QWidget):
         self.state = {}
         self.targets = {}
         self.editable = False
+        self.session_editable = False
         self.last_display = None
         self.slider_origin = None
         layout = QVBoxLayout(self)
@@ -40,6 +41,12 @@ class CalibrationEditor(QWidget):
         self.selector = Combo()
         self.selector.setAccessibleName("选择标定表或配置")
         top.addWidget(self.selector, 1)
+        self.lut_mode = Combo()
+        self.lut_mode.setAccessibleName("3D LUT 模式")
+        for value, text in PARAMETERS["lut_mode"].choices:
+            self.lut_mode.addItem(text, value)
+        self.lut_mode.activated.connect(lambda _: self.changed.emit("lut_mode", self.lut_mode.currentData()))
+        top.addWidget(self.lut_mode)
         self.example = button("看同组示例", self.open_example, "example")
         top.addWidget(self.example)
         layout.addLayout(top)
@@ -118,6 +125,7 @@ class CalibrationEditor(QWidget):
         self.lut_issues = lut_issues
         self.state, self.targets = {}, {}
         self.editable = False
+        self.session_editable = False
         with QSignalBlocker(self.selector):
             self.selector.clear()
             for table in tables:
@@ -165,7 +173,7 @@ class CalibrationEditor(QWidget):
                 self.grid.scrollToTop()
         note = self.sheet["note"] + "  行索引：" + self.sheet["axis"] if self.sheet else "所选 IQ 场景没有支持的标定表。"
         self.note.setText(" ".join([note, *self.lut_issues]))
-        self.render(self.state, self.targets, self.editable)
+        self.render(self.state, self.targets, self.session_editable)
         if self.sheet:
             self.topic_changed.emit(self.sheet["topic"])
 
@@ -177,7 +185,14 @@ class CalibrationEditor(QWidget):
         return f"{self.sheet['id']}/{row}/{col}"
 
     def render(self, state, targets, editable):
+        self.session_editable = editable
         self.state, self.targets, self.editable = state, targets, editable
+        self.lut_mode.setVisible(self.is_lut and "lut_mode" in state)
+        self.lut_mode.setEnabled(editable and "lut_mode" in state)
+        self.lut_mode.setCurrentIndex(self.lut_mode.findData(targets.get("lut_mode", state.get("lut_mode"))))
+        if self.is_lut and "lut_mode" in state:
+            manual = self.sheet["name"].endswith("· 手动")
+            self.editable = editable and (state["lut_mode"] == MANUAL_EXPOSURE) == manual
         if self.sheet and self.grid.isVisible():
             for row in range(self.grid.rowCount()):
                 for col in range(self.grid.columnCount()):
@@ -190,7 +205,7 @@ class CalibrationEditor(QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
-        self.render(self.state, self.targets, self.editable)
+        self.render(self.state, self.targets, self.session_editable)
 
     def selected_cell(self, *_):
         row, col = self.grid.currentRow(), self.grid.currentColumn()
@@ -249,6 +264,16 @@ class CalibrationEditor(QWidget):
             names = [str(ctx[k]) for k in ("ccm1", "ccm2") if ctx.get(k)]
             return f"回读模式 {ctx.get('ccm_mode', '未知')} · 当前矩阵 {' / '.join(dict.fromkeys(names)) or '未知'}"
         if topic == "lut3d":
+            if "lut_enabled" in ctx:
+                if self.state.get("lut3d", ctx["lut_enabled"]) == 0 or ctx.get("lut_bypass") == 1:
+                    return "仅预置 · 板端 3D LUT 已关闭或处于旁路"
+                live_mode = self.state.get("lut_mode", ctx.get("lut_mode"))
+                if (live_mode == MANUAL_EXPOSURE) != sheet["name"].endswith("· 手动"):
+                    return "切换上方 3D LUT 模式后可编辑此表"
+                if live_mode == MANUAL_EXPOSURE:
+                    return "手动表已选中 · 用色卡核对修改区域"
+                mode = {"RK_AIQ_OP_MODE_AUTO": "自动"}.get(live_mode, "未确认")
+                return f"板端{mode}模式 · 活动光源 {ctx.get('lut_light') or '未确认'} · 混合系数 {display(ctx.get('lut_alpha'))}"
             return f"回读模式 {ctx.get('lut_mode', '未知')} · 当前光源表及混合强度未确认"
         if topic == "lsc":
             profile = sheet.get("profile", {})
@@ -307,7 +332,7 @@ class CalibrationEditor(QWidget):
     def view_changed(self, _):
         self.curve.cancel()
         self.lut.plot.cancel()
-        self.render(self.state, self.targets, self.editable)
+        self.render(self.state, self.targets, self.session_editable)
 
     def choose_curve(self, _):
         group = self.curves["groups"][self.slice.currentIndex()]

@@ -187,7 +187,8 @@ class Workbench(QWidget):
         rail, nav = box(self, "rail", (11, 14, 11, 14), 6)
         rail.setFixedWidth(152)
         nav.addWidget(label("调参工作台", "inverse"))
-        nav.addWidget(label("RKISP / ISP30", "inverseNote"))
+        self.platform = label("RKISP", "inverseNote")
+        nav.addWidget(self.platform)
         nav.addSpacing(8)
         self.pages = QStackedWidget()
         self.navigation = QButtonGroup(self)
@@ -241,7 +242,7 @@ class Workbench(QWidget):
         actions = QHBoxLayout()
         self.refresh = button("刷新读数", self.refresh_requested.emit)
         self.restore = button("恢复连接时的值", self.restore_requested.emit)
-        self.save = button("全局保存 JSON", self.save_requested.emit, "primary")
+        self.save = button("导出 IQ 到本机", self.save_requested.emit, "primary")
         actions.addWidget(self.refresh)
         actions.addWidget(self.restore)
         actions.addStretch()
@@ -267,7 +268,7 @@ class Workbench(QWidget):
             layouts.append(layout)
         basic, gamma, exposure, balance, modules, calibration, defaults = layouts
         self.group(basic, "图像模式", MODES)
-        self.group(basic, "色彩参数", COLORS, "左侧为可调值，最右列为 IQ 文件基线。")
+        self.group(basic, "色彩参数", COLORS, "先固定机位，小幅调整一项，对照采集窗口。右列是 IQ 基线；可用下方按钮恢复连接时的值。")
 
         gamma_card, gamma_body = box(self)
         gamma_tools = QHBoxLayout()
@@ -325,7 +326,7 @@ class Workbench(QWidget):
             row.layout().itemAt(0).layout().insertWidget(2, link)
             self.calibration_links[key] = link
         calibration.addWidget(self.calibration, 1)
-        defaults.addWidget(label("所选 IQ 场景的参数基线。全局保存时改动写回此场景。", "muted", wrap=True))
+        defaults.addWidget(label("所选场景的 IQ 基线。导出时，已确认的改动写入本机 JSON。", "muted", wrap=True))
         self.table = QTableWidget(0, 2)
         self.table.setHorizontalHeaderLabels(("参数", "IQ 文件默认值"))
         self.table.verticalHeader().hide()
@@ -446,6 +447,12 @@ class Workbench(QWidget):
 
     def open(self, host, reply):
         self.session_info = " / ".join(filter(None, (reply.get("video"), reply.get("iq_scene")))) or host
+        self.modern = reply.get("scene_key") == "scene_isp39"
+        platform = {"scene_isp30": "ISP30", "scene_isp39": "ISP39"}.get(reply.get("scene_key"))
+        self.platform.setText(f"RKISP / {platform}" if platform else "RKISP")
+        for row in self.rows.values():
+            row.show()
+            row.parentWidget().show()
         self.defaults = reply["defaults"]
         sheets = reply.get("calibration", [])
         self.calibration.set_catalog(sheets, self.defaults, reply.get("lut_issues", ()))
@@ -471,16 +478,29 @@ class Workbench(QWidget):
             name = PARAMETERS[key].label if key in PARAMETERS else "Gamma 曲线"
             self.table.setItem(index, 0, QTableWidgetItem(name))
             self.table.setItem(index, 1, QTableWidgetItem(display_value(key, value)))
-        if reply.get("scene_key") == "scene_isp39":
-            self.pages.setCurrentIndex(PAGES.index("标定参数"))
+        if self.modern:
+            state = reply["state"]
+            supported = (bool(state.keys() & (MODES.keys() | COLORS.keys())), "gamma_curve" in state,
+                         bool(state.keys() & AE_CONTROLS.keys()), "wb_mode" in state,
+                         bool(state.keys() & (DETAIL_CONTROLS.keys() | TONE_CONTROLS.keys() | OPTICS.keys() | COLOR_SPACE.keys())),
+                         bool(sheets), True)
+            for i, usable in enumerate(supported):
+                self.navigation.button(i).setVisible(usable)
+            self.pages.setCurrentIndex(next(i for i, usable in enumerate(supported) if usable))
         else:
+            for i in range(len(PAGES)):
+                self.navigation.button(i).show()
+            self.rows["lut_mode"].setVisible("lut_mode" in self.defaults)
             self.pages.setCurrentIndex(PAGES.index("IQ 默认值") if "offline" in reply else 0)
         self.navigation.button(self.pages.currentIndex()).setChecked(True)
 
     def set_runtime(self, runtime):
         self.calibration.runtime = runtime
-        self.tone_readings.setText(f"运行时力度（只读） · 去雾 {runtime.get('dehaze_strength', '未知')} / "
-                                   f"增强 {runtime.get('enhance_strength', '未知')}；IQ 曲线可在标定表中调整。")
+        if getattr(self, "modern", False):
+            self.tone_readings.setText("降噪、锐化及 Gamma 请到「标定参数」选择对应的表。")
+        else:
+            self.tone_readings.setText(f"运行时力度（只读） · 去雾 {runtime.get('dehaze_strength', '未知')} / "
+                                       f"增强 {runtime.get('enhance_strength', '未知')}；IQ 曲线可在标定表中调整。")
         limit = runtime.get("ldch_max")
         row = self.rows["ldch_level"]
         with QSignalBlocker(row.control):
@@ -568,7 +588,7 @@ class Workbench(QWidget):
                 elif ("video_" in key) != mode.endswith("_CONT_VIDEO"):
                     notices[key] = "当前 AF 模式使用另一组窗口。"
         for key in ("ae_ev", "hdr_ev"):
-            notices[key] = "指南参考 −200% 至 +200%，ISP30 标定字段范围 −500% 至 +500%。请按设备回读和亮度核对。"
+            notices[key] = "曝光补偿调整自动曝光的目标亮度。请小幅调节，并核对实际曝光及画面高光。"
         self.readings = state
         self.calibration.render(state, targets, editable)
         for key in (*self.rows, "gamma_curve"):
@@ -584,6 +604,14 @@ class Workbench(QWidget):
             self.reasons[key] = reason
         for key, row in self.rows.items():
             row.render(targets.get(key, state.get(key)), self.reasons[key], key in targets, notices.get(key, ""))
+        if getattr(self, "modern", False):
+            cards = {}
+            for key, row in self.rows.items():
+                row.setVisible(key in state)
+                card = row.parentWidget()
+                cards[card] = cards.get(card, False) or key in state
+            for card, visible in cards.items():
+                card.setVisible(visible)
         self.gamma_hint.setText(TOPICS["gamma_curve"].hint + "  " + (self.reasons["gamma_curve"] or notices.get("gamma_curve", "")))
         self.update_targets(targets)
         self.gamma_plot.render_curves(targets.get("gamma_curve", state.get("gamma_curve")),

@@ -80,7 +80,7 @@ class Sheet:
         if self.topic == "lsc":
             return dict(axis="网格列", groups=[
                 dict(label=f"网格第 {r+1} 行", start=r*17, axes=[list(range(1, 18))]) for r in range(17)])
-        if self.topic == "lut3d":
+        if self.topic in ("lut3d", "gamma_curve"):
             return dict(axis=self.axis, groups=[dict(label="全部采样点", start=0, axes=[self.labels])])
         return None  # CCM output channels are categories, not successive samples.
 
@@ -290,14 +290,57 @@ def profiles(scene, path, names):
                 yield i, node
 
 
+ISO_PATH = "/sensor_calib/iso_list"
+ISP39_AUTO = (
+    ("blc", "BLC · TNR 前黑电平", "blc", tuple(
+        ("obcPreTnr", Column(f"hw_blcC_ob{c}_val", c, -4096, 4095, 0)) for c in ("R", "Gr", "Gb", "B"))),
+    ("bayertnr", "RAW 时域降噪", "bayer3d", (
+        ("curFrmSpNr", Column("hw_btnrT_spNrOut_alpha", "当前帧空滤权重", 0, 1)),
+        ("preFrmSpNr", Column("hw_btnrT_spNrOut_alpha", "前帧空滤权重", 0, 1)))),
+    ("ynr", "亮度降噪", "ynr", (("loNr_bifilt", Column("hw_ynrT_bifiltOut_alpha", "低频双边输出权重", 0, 1)),)),
+    ("cnr", "色度降噪", "cnr", (
+        ("loNrGuide_bifilt", Column("hw_cnrT_bifiltOut_alpha", "低频双边输出权重", 0, 1)),
+        ("hiNr_bifilt", Column("hw_cnrT_bifiltOut_alpha", "高频双边输出权重", 0, 1)))),
+    ("sharp", "锐化", "sharp", (("sharpOpt", Column("hw_sharpT_hfHiGlbShpScl_val", "高频全局锐化强度", 0, 31.275)),)),
+)
+
+
+def isp39_sheets(scene, iso_axis):
+    if (isinstance(iso_axis, list) and len(iso_axis) == 13 and all(type(x) is int and x > 0 for x in iso_axis)
+            and all(a < b for a, b in zip(iso_axis, iso_axis[1:]))):
+        for module, title, topic, fields in ISP39_AUTO:
+            path = f"{module}/stAuto/dyn"
+            node = lookup(scene, path)
+            if not isinstance(node, list) or len(node) != len(iso_axis):
+                continue
+            rows = [[(i, group, col.field) for group, col in fields] for i in range(len(node))]
+            yield Sheet("/"+path, title+" · 自动", topic, "按传感器 ISO 表编辑自动参数。",
+                        "ISO", iso_axis, tuple(col for _, col in fields), rows, {}, {(): len(node)}, node)
+    gamma = lookup(scene, "gamma/stAuto/dyn")
+    curve = "hw_gammaT_outCurve_val"
+    for i, node in enumerate(gamma if isinstance(gamma, list) else []):
+        if not array_sizes(node, {curve: 49}) or type(node.get("iso")) is not int:
+            continue
+        yield Sheet(f"/gamma/stAuto/dyn/{i}", f"Gamma · 自动 · ISO {node['iso']}", "gamma_curve",
+                    "横轴为硬件采样序号。调整后保持灰阶单调。", "采样索引", list(range(49)),
+                    (Column(curve, "输出码值", 0, 4095, 0),), [[(curve, j)] for j in range(49)],
+                    {("iso",): node["iso"]}, {(curve,): 49}, node)
+
+
 class Calibration:
-    def __init__(self, scene, scene_key="scene_isp30"):
+    def __init__(self, scene, scene_key="scene_isp30", *, iso_axis=None, control_paths=None):
         self.scene_key = scene_key
         self.tables = {}
         self.cells = {}
         self.defaults = {}
         self.lut_issues = []
+        self.iso_axis = iso_axis
+        self.control_paths = control_paths or {}
+        self.read_paths = {}
+        self.sensor_iso_tables = set()
         catalog = list(sheets(scene)) if scene_key == "scene_isp30" else []
+        if scene_key == "scene_isp39":
+            catalog.extend(isp39_sheets(scene, iso_axis))
         if scene_key in ("scene_isp30", "scene_isp39"):
             catalog.extend(lut_sheets(scene, scene_key, self.lut_issues))
         for sheet in catalog:
@@ -306,6 +349,8 @@ class Calibration:
                 continue
             key = f"cal{len(self.tables)}"
             self.tables[key] = sheet
+            if scene_key == "scene_isp39" and sheet.axis == "ISO":
+                self.sensor_iso_tables.add(key)
             for (r, c), value in values.items():
                 cell = f"{key}/{r}/{c}"
                 self.defaults[cell] = value
@@ -315,17 +360,50 @@ class Calibration:
     def metadata(self):
         return [sheet.metadata(key) for key, sheet in self.tables.items()]
 
+    def native_path(self, iq_path):
+        if self.scene_key != "scene_isp39":
+            return iq_path
+        _, module, suffix = iq_path.split("/", 2)
+        if module == "lut3d":
+            suffix = suffix.replace("tunning/", "attr/", 1)
+        else:
+            module = "btnr" if module == "bayertnr" else module
+            suffix = "attr/" + suffix
+        return f"/uapi/0/{module}_uapi/{suffix}"
+
     def read(self, socket_path, keys, reader):
         wanted = {self.cells[k][0] for k in keys if k in self.cells}
         state = {}
+        if wanted & self.sensor_iso_tables and reader(socket_path, [ISO_PATH]).get(ISO_PATH) != self.iso_axis:
+            wanted -= self.sensor_iso_tables
         groups = [k for k in self.tables if k in wanted]
+        if self.scene_key == "scene_isp39":
+            # This receiver returns only the last UAPI endpoint in a mixed read.
+            # Share a reply between LUTs belonging to the same calibration DB.
+            raw = {}
+            for root in dict.fromkeys(self.tables[k].root for k in groups):
+                path = self.read_paths.get(root, self.native_path(root))
+                value = reader(socket_path, [path]).get(path)
+                if value is None and root not in self.read_paths and root.startswith("/lut3d/"):
+                    # Older ISP39 receivers expose only IQ JSON paths.
+                    path = root
+                    value = reader(socket_path, [path]).get(path)
+                if value is not None:
+                    self.read_paths[root] = path
+                raw[root] = value
+            return self.read_groups(groups, raw, keys)
         for start in range(0, len(groups), 4):
             batch = groups[start:start+4]
             raw = reader(socket_path, list(dict.fromkeys(self.tables[k].root for k in batch)))
-            for k in batch:
-                sheet = self.tables[k]
-                for (r, c), value in sheet.read(raw.get(sheet.root)).items():
-                    cell = f"{k}/{r}/{c}"
-                    if cell in keys and cell in self.cells:
-                        state[cell] = value
+            state.update(self.read_groups(batch, raw, keys))
+        return state
+
+    def read_groups(self, groups, raw, keys):
+        state = {}
+        for k in groups:
+            sheet = self.tables[k]
+            for (r, c), value in sheet.read(raw.get(sheet.root)).items():
+                cell = f"{k}/{r}/{c}"
+                if cell in keys and cell in self.cells:
+                    state[cell] = value
         return state

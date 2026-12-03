@@ -199,7 +199,12 @@ class ConnectionPage(QWidget):
         message = (error or f"发现 {len(nodes)} 条主链路，请选择后继续") if nodes else (
             error or "未发现 RKISP 主链路，可检查板卡后重新扫描")
         self.set_stage(3 if not error else 2, None, message, "error" if error or not nodes else "ok")
-        if nodes:
+        usable = [i for i, node in enumerate(nodes, 1) if node["sensor"]]
+        if not error and len(usable) == 1:
+            self.node.setCurrentIndex(usable[0])
+        elif nodes and not usable and not error:
+            self.set_stage(2, None, "已找到 ISP，但没有可选的传感器。请检查相机接线和 Media 链路后重新扫描。", "error")
+        elif nodes:
             self.node.setFocus()
 
     def node_changed(self):
@@ -231,15 +236,22 @@ class ConnectionPage(QWidget):
             self.iq.setCurrentIndex(self.iq.findData(preferred))
         self.iq_field.show()
         self.finish_selection(f"找到 {len(names)} 个 IQ 文件，其中 {len(matched)} 个按型号匹配。请选择基线。", "ok")
-        self.iq.setFocus()
+        if loaded and self.iq.currentData() == loaded:
+            self.select_node(loaded)
+        else:
+            self.iq.setFocus()
 
     def choose_scene(self, scenes):
         self.scene.clear()
         for scene in scenes:
             self.scene.addItem(" / ".join(scene), scene)
         self.scene_field.show()
-        self.finish_selection("请选择导出时写回的 IQ 场景。实时调参使用板卡当前运行的场景。", "ok")
-        self.scene.setFocus()
+        if len(scenes) == 1:
+            self.finish_selection(f"导出场景为 {' / '.join(scenes[0])}。点击「打开调参」读取板卡当前值。", "ok")
+            self.open_button.setFocus()
+        else:
+            self.finish_selection("请选择导出时写回的 IQ 场景。实时调参使用板卡当前运行的场景。", "ok")
+            self.scene.setFocus()
 
     def finish_selection(self, message, tone="error"):
         self.node.setEnabled(True)

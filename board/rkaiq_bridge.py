@@ -3,14 +3,17 @@
 import json
 import math
 import os
+import select
 import socket
 import struct
 import subprocess
 import sys
+import time
 from copy import deepcopy
 from dataclasses import dataclass, field
-from rkaiq_calibration import Calibration, same as same_calibration
 
+import rkaiq_newstruct as isp39
+from rkaiq_calibration import Calibration, same as same_calibration
 from rkaiq_controls import (
     AE_CONTROLS, AE_FLAGS, AE_GROUPS, exposure_flag, COLORS, CPROC, EXPOSURE, EXPOSURE_FRAMES, EXPOSURE_INFO,
     GAMMA_CURVE, GAMMA_PATH, GRAY_CPSL, GRAY_OFF, GRAY_ON, IQ_CONTROLS, MANUAL_EXPOSURE, PARAMETERS, WORK_MODE,
@@ -23,6 +26,9 @@ from rkaiq_media import (
 
 HEADER = struct.Struct("<4siiIII")
 MAGIC = b"R\xaa\xffK"
+# Keep the receiver through short pauses to inspect the image. Release it
+# while the desktop is idle so another camera tool can use the same endpoint.
+IDLE_RELEASE_SECONDS = 8
 AE_COMM = "/ae_calib/CommCtrl"
 AE_MANUAL = AE_COMM + "/AecManualCtrl"
 CPSL = "/cpsl/param/enable"
@@ -52,12 +58,15 @@ class TuningSession:
     route: dict
     state: dict
     calibration: Calibration
+    api: object = field(default=None)
     initial: dict = field(init=False)
     edited: set = field(default_factory=set)
     calibration_targets: dict = field(default_factory=dict)
 
     def __post_init__(self):
         self.initial = self.state.copy()
+        if self.api is None:
+            self.api = self.path
 
 
 def iq_packet(command, operations):
@@ -82,23 +91,55 @@ def iq_reply(connection):
     return command, payload
 
 
+class SessionSocket:
+    """Reuse the ISP39 receiver while servicing one desktop session."""
+    def __init__(self, path):
+        self.path = path
+        self.connection = None
+
+    def close(self):
+        if self.connection is not None:
+            self.connection.close()
+            self.connection = None
+
+    def request(self, reads, changes):
+        # A broken idle connection is safe to retry only for a read.
+        retry = self.connection is not None and not changes
+        for attempt in range(2 if retry else 1):
+            try:
+                if self.connection is None:
+                    self.connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    self.connection.settimeout(4)
+                    self.connection.connect(self.path)
+                return socket_request(self.connection, reads, changes)
+            except (OSError, ValueError, KeyError, TypeError, struct.error) as error:
+                self.close()
+                if not retry or attempt or not isinstance(error, (ConnectionError, TimeoutError)):
+                    raise
+
+
 def exchange(path, reads, changes=None):
+    if isinstance(path, SessionSocket):
+        return path.request(reads, changes)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
         connection.settimeout(4)
         connection.connect(path)
-        if changes:
-            connection.sendall(iq_packet(0, [
-                {"op": "replace", "path": field, "value": value}
-                for field, value in changes.items()
-            ]))
-        connection.sendall(iq_packet(1, [{"path": field} for field in reads]))
-        command, payload = iq_reply(connection)
-        if changes and command == 0:
-            command, payload = iq_reply(connection)
-        if command != 1 or not payload:
-            raise OSError("RKAIQ 未返回参数读数")
-        items = json.loads(payload)
+        return socket_request(connection, reads, changes)
 
+
+def socket_request(connection, reads, changes):
+    if changes:
+        connection.sendall(iq_packet(0, [
+            {"op": "replace", "path": field, "value": value}
+            for field, value in changes.items()
+        ]))
+    connection.sendall(iq_packet(1, [{"path": field} for field in reads]))
+    command, payload = iq_reply(connection)
+    if changes and command == 0:
+        command, payload = iq_reply(connection)
+    if command != 1 or not payload:
+        raise OSError("RKAIQ 未返回参数读数")
+    items = json.loads(payload)
     return {item["path"]: item["value"] for item in items}
 
 
@@ -166,17 +207,18 @@ def number(value):
     return type(value) in (int, float) and math.isfinite(value)
 
 
-def exposure_state(attributes, keys):
+def exposure_state(attributes, keys, modern=False):
     state = {}
     for key in keys:
         spec = AE_CONTROLS[key]
-        value = optional_value(attributes, spec.path.removeprefix(EXPOSURE))
+        field = spec.path.removeprefix(EXPOSURE)
+        value = optional_value(attributes, isp39.exposure_field(field) if modern else field)
         if compatible_value(key, value):
             state[key] = normalize_value(key, value)
     return state
 
 
-def exposure_capabilities(path, attributes):
+def exposure_capabilities(path, attributes, modern=False):
     mode = read_parameters(path, [WORK_MODE]).get(WORK_MODE)
     mode = optional_value(mode, "/mode")
     mode = mode if isinstance(mode, str) else None
@@ -185,7 +227,8 @@ def exposure_capabilities(path, attributes):
         return mode, None, {}, {}
     group, times, gains = AE_GROUPS[frames > 1]
     prefix = "Lin" if frames == 1 else "Hdr"
-    info = read_parameters(path, [EXPOSURE_INFO]).get(EXPOSURE_INFO)
+    endpoint = isp39.EXP_INFO if modern else EXPOSURE_INFO
+    info = read_parameters(path, [endpoint]).get(endpoint)
     root = f"/{prefix}AeInfo"
     ranges, current = {}, {}
     for field, keys, real_field in (("stExpTimeRange", times, "integration_time"),
@@ -193,31 +236,40 @@ def exposure_capabilities(path, attributes):
         for frame, key in enumerate(keys[:frames]):
             index = "" if frames == 1 else f"/{frame}"
             suffix = f"{prefix}AeRange/{field}{index}"
-            for source, route in ((info, f"{root}/{suffix}"), (attributes, f"/stAuto/{suffix}")):
-                bounds = optional_value(source, route)
+            if modern:
+                section = "/linExpInfo" if frames == 1 else "/hdrExpInfo"
+                quantity = "time" if field == "stExpTimeRange" else "gain"
+                names = (f"sw_aeT_{quantity}_min", f"sw_aeT_{quantity}_max")
+                candidates = (optional_value(info, f"{section}/expRange{index}"),)
+                value = optional_value(info, f"{section}/expParam{index}/{real_field}")
+            else:
+                names = ("Min", "Max")
+                candidates = (optional_value(info, f"{root}/{suffix}"), optional_value(attributes, f"/stAuto/{suffix}"))
+                exp = "LinearExp" if frames == 1 else f"HdrExp/{frame}"
+                value = optional_value(info, f"{root}/{exp}/{real_field}")
+            for bounds in candidates:
                 if isinstance(bounds, dict):
-                    low, high = bounds.get("Min"), bounds.get("Max")
+                    low, high = (bounds.get(k) for k in names)
                     if number(low) and number(high) and 0 < low <= high:
                         scale = AE_CONTROLS[key].scale
                         ranges[key] = (low * scale, high * scale)
                         break
-            exp = "LinearExp" if frames == 1 else f"HdrExp/{frame}"
-            value = optional_value(info, f"{root}/{exp}/{real_field}")
             if number(value) and value > 0:
                 current[key] = value * AE_CONTROLS[key].scale
     if frames == 1:
-        luma = optional_value(info, "/LinAeInfo/MeanLuma")
+        luma = optional_value(info, "/linExpInfo/meanLuma" if modern else "/LinAeInfo/MeanLuma")
         if number(luma):
             current["mean_luma"] = luma
     return mode, group, ranges, current
 
 
-def ae_parameters(path, updates, available, edited=None, *, restoring=False):
-    attributes = (exchange(path, [EXPOSURE]) if updates else read_parameters(path, [EXPOSURE])).get(EXPOSURE)
-    mode, group, ranges, current = exposure_capabilities(path, attributes)
+def ae_parameters(path, updates, available, edited=None, *, restoring=False, modern=False):
+    endpoint = isp39.EXP_ATTR if modern else EXPOSURE
+    attributes = (exchange(path, [endpoint]) if updates else read_parameters(path, [endpoint])).get(endpoint)
+    mode, group, ranges, current = exposure_capabilities(path, attributes, modern)
     flags = {k for k, spec in AE_FLAGS.items() if group and f"/{group}/" in spec.path}
     keys = ({"ae_mode"} | ranges.keys() | flags) & available
-    state = exposure_state(attributes, keys)
+    state = exposure_state(attributes, keys, modern)
     if not updates:
         return state, ranges, mode, current
     if not updates.keys() <= state.keys():
@@ -253,11 +305,12 @@ def ae_parameters(path, updates, available, edited=None, *, restoring=False):
             if not low <= value <= high:
                 raise ValueError(f"{spec.label} 超出设备范围 {low:.6g}–{high:.6g}")
             value /= spec.scale
-        writes[spec.path] = int(value) if key in flags else value
-    confirmed_attributes = exchange(path, [EXPOSURE], writes)[EXPOSURE]
-    state = exposure_state(confirmed_attributes, keys)
+        field = endpoint + isp39.exposure_field(spec.path.removeprefix(EXPOSURE)) if modern else spec.path
+        writes[field] = int(value) if key in flags else value
+    confirmed_attributes = exchange(path, [endpoint], writes)[endpoint]
+    state = exposure_state(confirmed_attributes, keys, modern)
     confirm_updates(state, changes, edited)
-    mode_after, _, ranges_after, current_after = exposure_capabilities(path, confirmed_attributes)
+    mode_after, _, ranges_after, current_after = exposure_capabilities(path, confirmed_attributes, modern)
     if mode_after != mode:
         raise ValueError("工作模式在写入后发生变化，请重新核对刷新的读数")
     return state, ranges_after, mode_after, current_after
@@ -319,21 +372,115 @@ def runtime_context(path, available):
     return ctx
 
 
+def isp39_parameters(path, keys, calibration, updates=None, edited=None):
+    updates = updates or {}
+    paths = calibration.control_paths
+    state = {}
+    lut = {k: f for k, f in isp39.LUT_FIELDS.items() if k in keys}
+    if lut:
+        changes = {isp39.LUT_ATTR + "/" + lut[k]: int(v) if type(v) is bool else v
+                   for k, v in updates.items() if k in lut}
+        if changes:
+            exchange(path, [isp39.LUT_ATTR], changes)
+        deadline = time.monotonic() + 1.0
+        while True:
+            status = read_parameters(path, [isp39.LUT_STATUS]).get(isp39.LUT_STATUS) or {}
+            for key, field in lut.items():
+                if compatible_value(key, status.get(field)):
+                    state[key] = normalize_value(key, status[field])
+            if not changes or all(state.get(k) == updates[k] for k in updates if k in lut) or time.monotonic() >= deadline:
+                break
+            time.sleep(.04)
+    wb = {k: paths[k] for k in keys if k.startswith("wb_") and k in paths}
+    if wb:
+        root = "/uapi/0/awb_uapi/attr/wbGainCtrl"
+        changes = {root + wb[k][len(isp39.WB):]: isp39.native(k, v) for k, v in updates.items() if k in wb}
+        raw = (exchange(path, [root], changes) if changes else read_parameters(path, [root])).get(root)
+        for k, field in wb.items():
+            value = isp39.desktop(k, optional_value(raw, field[len(isp39.WB):]))
+            if compatible_value(k, value):
+                state[k] = normalize_value(k, value)
+    cp = {k: paths[k] for k in keys if k in (*COLORS, "enable") and k in paths}
+    if cp:
+        attr = "/uapi/0/cp_uapi/attr"
+        info = "/uapi/0/cp_uapi/info"
+        raw = read_parameters(path, [attr]).get(attr)
+        branch = {"RK_AIQ_OP_MODE_MANUAL": "stMan", "RK_AIQ_OP_MODE_AUTO": "stAuto"}.get(optional_value(raw, "/opMode"))
+        fields = {k: field[3:] for k, field in cp.items() if k == "enable" or field.startswith(f"/cp/{branch}/")}
+        if updates.keys() & (cp.keys() - fields.keys()):
+            raise ValueError("色彩处理模式与 IQ 基线不同，请重新选择与板卡匹配的文件")
+        changes = {attr + fields[k]: int(v) for k, v in updates.items() if k in fields}
+        if changes:
+            raw = exchange(path, [attr], changes).get(attr)
+        for k, field in fields.items():
+            value = optional_value(raw, field)
+            if compatible_value(k, value):
+                state[k] = normalize_value(k, value)
+        if changes and raw and not raw.get("bypass"):
+            deadline = time.monotonic() + 1.0
+            while True:
+                actual = read_parameters(path, [info]).get(info)
+                expected = {k: v for k, v in updates.items() if k in fields and (k == "enable" or raw.get("en"))}
+                if all(matches(optional_value(actual, "/en" if k == "enable" else "/stMan/sta/" + k), v)
+                       for k, v in expected.items()):
+                    break
+                if time.monotonic() >= deadline:
+                    raise OSError("色彩处理配置已写入，但运行状态尚未确认。请刷新后核对画面")
+                time.sleep(0.04)
+    confirm_updates(state, updates, edited)
+    return state
+
+
+def isp39_auto_exposure(path, keys, mode, updates=None, *, restoring=False):
+    frames = EXPOSURE_FRAMES.get(mode)
+    fields = {k: v for k, v in isp39.AE_AUTO.items() if k in keys}
+    for key, applicable in (("ae_ev", frames == 1), ("hdr_ev", frames in (2, 3))):
+        if not applicable:
+            fields.pop(key, None)
+    if not fields:
+        return {}
+    root = "/uapi/0/ae_uapi/attr"
+    updates = updates or {}
+    if not updates.keys() <= fields.keys():
+        raise ValueError("当前工作模式与曝光补偿分支不符，请刷新")
+    if updates and not restoring:
+        op = isp39.EXP_ATTR + "/commCtrl/sw_aeT_opt_mode"
+        if read_parameters(path, [op]).get(op) != "RK_AIQ_OP_MODE_AUTO":
+            raise ValueError("请切换到自动曝光后调整曝光补偿或防频闪")
+    writes = {root + fields[k]: int(v) if isinstance(v, bool) else isp39.native(k, v) for k, v in updates.items()}
+    data = (exchange(path, [root], writes) if writes else read_parameters(path, [root])).get(root)
+    state = {}
+    for key, field in fields.items():
+        value = isp39.desktop(key, optional_value(data, field))
+        if compatible_value(key, value):
+            state[key] = normalize_value(key, value)
+    return state
+
+
 def read_live(path, available, calibration, *, runtime=True):
-    state = iq_parameters(path, {}, available)
+    modern = calibration.scene_key == "scene_isp39"
+    state = isp39_parameters(path, available, calibration) if modern else iq_parameters(path, {}, available)
     if "gray" in available:
         try:
             state["gray"] = gray_mode(path)
         except READ_ERRORS:
             pass
-    ae, ranges, mode, current = ae_parameters(path, {}, available) if available & AE_CONTROLS.keys() else ({}, {}, None, {})
+    ae, ranges, mode, current = ae_parameters(path, {}, available, modern=modern) if available & AE_CONTROLS.keys() else ({}, {}, None, {})
     if mode is None and available & {"ae_ev", "hdr_ev"}:
         mode = optional_value(read_parameters(path, [WORK_MODE]).get(WORK_MODE), "/mode")
     state.update(ae)
+    if modern:
+        state.update(isp39_auto_exposure(path, available, mode))
     state.update(calibration.read(path, available, read_parameters))
     reply = {"state": state, "ranges": ranges, "work_mode": mode, "actual_exposure": current, "full_state": True}
     if runtime:
         reply["runtime"] = runtime_context(path, available) if calibration.scene_key == "scene_isp30" else {}
+        if modern and any(t.topic == "lut3d" for t in calibration.tables.values()):
+            status = read_parameters(path, [isp39.LUT_STATUS]).get(isp39.LUT_STATUS) or {}
+            detail = status.get("alut3dStatus") or {}
+            reply["runtime"].update(lut_mode=status.get("opMode"), lut_enabled=status.get("en"),
+                                    lut_bypass=status.get("bypass"), lut_light=detail.get("sw_lut3dC_illuUsed_name"),
+                                    lut_alpha=detail.get("sw_lut3dT_alpha_val"))
     return reply
 
 
@@ -341,7 +488,7 @@ def update_live(session, updates, *, restoring=False):
     if not isinstance(updates, dict):
         raise ValueError("无效的参数请求")
     if not updates:
-        reply = read_live(session.path, session.baseline.keys(), session.calibration)
+        reply = read_live(session.api, session.baseline.keys(), session.calibration)
         session.state = reply["state"]
         return reply
     groups, errors = {}, []
@@ -357,7 +504,10 @@ def update_live(session, updates, *, restoring=False):
                 spec and spec.minimum is not None and not spec.minimum <= value <= spec.maximum):
             errors.append(f"{key} 当前不可调或超出范围")
             continue
-        group = "ae" if key in AE_CONTROLS else "gray" if key == "gray" else IQ_PATHS[key].split("/", 2)[1]
+        if session.calibration.scene_key == "scene_isp39" and key in isp39.AE_AUTO:
+            group = "ae_auto"
+        else:
+            group = "ae" if key in AE_CONTROLS else "gray" if key == "gray" else IQ_PATHS[key].split("/", 2)[1]
         groups.setdefault(group, {})[key] = value
     reply = {"state": {}}
     for group, changes in groups.items():
@@ -366,13 +516,20 @@ def update_live(session, updates, *, restoring=False):
                 state = update_calibration(session, group, changes)
             elif group == "ae":
                 state, ranges, mode, current = ae_parameters(
-                    session.path, changes, session.baseline.keys(), session.edited, restoring=restoring)
+                    session.api, changes, session.baseline.keys(), session.edited, restoring=restoring,
+                    modern=session.calibration.scene_key == "scene_isp39")
                 reply.update(ranges=ranges, work_mode=mode, actual_exposure=current)
                 for key in AE_CONTROLS:
                     session.state.pop(key, None)
+            elif group == "ae_auto":
+                mode = optional_value(read_parameters(session.api, [WORK_MODE]).get(WORK_MODE), "/mode")
+                state = isp39_auto_exposure(session.api, changes, mode, changes, restoring=restoring)
+                confirm_updates(state, changes, session.edited)
+            elif session.calibration.scene_key == "scene_isp39":
+                state = isp39_parameters(session.api, changes.keys(), session.calibration, changes, session.edited)
             elif group == "gray":
-                request(session.path, GRAY_SET, U32.pack(changes["gray"]))
-                state = {"gray": gray_mode(session.path)}
+                request(session.api, GRAY_SET, U32.pack(changes["gray"]))
+                state = {"gray": gray_mode(session.api)}
                 confirm_updates(state, changes, session.edited)
             else:
                 if "dehaze_filter" in changes or "enhance" in changes:
@@ -385,18 +542,18 @@ def update_live(session, updates, *, restoring=False):
                                 raise ValueError("无法确认互斥子功能状态")
                             changes[other] = False
                 if "ae_ev" in changes or "hdr_ev" in changes:
-                    work = read_parameters(session.path, [WORK_MODE]).get(WORK_MODE)
+                    work = read_parameters(session.api, [WORK_MODE]).get(WORK_MODE)
                     frames = EXPOSURE_FRAMES.get(optional_value(work, "/mode"))
                     if not restoring and (not frames or ("ae_ev" in changes) != (frames == 1)):
                         raise ValueError("当前工作模式与补偿分支不符，请刷新")
                     if not restoring:
-                        ae = read_parameters(session.path, [EXPOSURE]).get(EXPOSURE)
+                        ae = read_parameters(session.api, [EXPOSURE]).get(EXPOSURE)
                         if optional_value(ae, "/AecOpType") != "RK_AIQ_OP_MODE_AUTO":
                             raise ValueError("需确认自动曝光模式后调整曝光补偿")
                 if "af_position" in changes:
                     if not restoring:
                         mode_path = IQ_PATHS["af_mode"]
-                        af_mode = changes.get("af_mode") or read_parameters(session.path, [mode_path]).get(mode_path)
+                        af_mode = changes.get("af_mode") or read_parameters(session.api, [mode_path]).get(mode_path)
                         if af_mode != "CalibDbV2_AFMODE_FIXED":
                             raise ValueError("当前焦点未处于固定模式")
                     bounds = optical_context(session.route).get("focus_range")
@@ -409,10 +566,10 @@ def update_live(session, updates, *, restoring=False):
                 if "ldch_level" in changes:
                     limit_path = "/aldch/param/correct_level_max"
                     limits = [optional_value(session.reference, limit_path),
-                              read_parameters(session.path, [limit_path]).get(limit_path)]
+                              read_parameters(session.api, [limit_path]).get(limit_path)]
                     if any(number(limit) and changes["ldch_level"] > limit for limit in limits):
                         raise ValueError("等级超出当前镜头的校正上限")
-                state = iq_parameters(session.path, changes, session.state.keys(), session.edited)
+                state = iq_parameters(session.api, changes, session.state.keys(), session.edited)
             reply["state"].update(state)
         except READ_ERRORS as error:
             errors.append(str(error))
@@ -423,31 +580,69 @@ def update_live(session, updates, *, restoring=False):
 
 
 def restore_initial(session):
-    current = read_live(session.path, session.baseline.keys(), session.calibration, runtime=False)["state"]
+    overview = read_live(session.api, session.baseline.keys(), session.calibration)
+    current = overview["state"]
     session.state = current
     changes = {key: value for key, value in session.initial.items() if key in current and current[key] != value}
-    warning = update_live(session, changes, restoring=True).get("warning") if changes else None
-    reply = read_live(session.path, session.baseline.keys(), session.calibration)
+    warnings = []
+    if session.calibration.scene_key == "scene_isp39" and "lut_mode" in session.initial:
+        by_mode = {}
+        for key in list(changes):
+            cell = session.calibration.cells.get(key)
+            if cell and (mode := lut_table_mode(session.calibration.tables[cell[0]])):
+                by_mode.setdefault(mode, {})[key] = changes.pop(key)
+        if by_mode:
+            changes["lut_mode"] = session.initial["lut_mode"]
+            for mode, cells in by_mode.items():
+                if session.state.get("lut_mode") != mode:
+                    switched = update_live(session, {"lut_mode": mode}, restoring=True)
+                    if "warning" in switched:
+                        warnings.append(switched["warning"])
+                        continue
+                restored = update_live(session, cells, restoring=True)
+                if "warning" in restored:
+                    warnings.append(restored["warning"])
+    if changes:
+        partial = update_live(session, changes, restoring=True)
+        if "warning" in partial:
+            warnings.append(partial["warning"])
+    reply = read_live(session.api, session.baseline.keys(), session.calibration) if changes or warnings else overview
     session.state = reply["state"].copy()
     remaining = [k for k, value in session.initial.items() if not matches(session.state.get(k), value)]
     if remaining:
         reply["warning"] = "未能恢复：" + "、".join(remaining[:12])
-        if warning:
-            reply["warning"] += " · " + warning
+        if warnings:
+            reply["warning"] += " · " + " · ".join(warnings)
     return reply
+
+
+def lut_table_mode(sheet):
+    if sheet.root.startswith("/lut3d/"):
+        return MANUAL_EXPOSURE if "/stMan/" in sheet.root else "RK_AIQ_OP_MODE_AUTO"
 
 
 def update_calibration(session, group, changes):
     cal = session.calibration
-    before = cal.read(session.path, changes, read_parameters)
+    sheet = cal.tables[group]
+    if cal.read_paths.get(sheet.root, sheet.root) != sheet.root and (mode := lut_table_mode(sheet)):
+        status = read_parameters(session.api, [isp39.LUT_STATUS]).get(isp39.LUT_STATUS) or {}
+        if status.get("opMode") != mode:
+            label = "手动表" if mode == MANUAL_EXPOSURE else "自动选光源"
+            raise ValueError(f"请先将 3D LUT 模式切换至「{label}」，再编辑此表")
+    before = cal.read(session.api, changes, read_parameters)
     if any(k not in before or not same_calibration(before[k], session.state[k]) for k in changes):
         raise ValueError("标定表的读数、索引或配置已变化，请核对刷新结果后再调节")
     if any(before[k] != value and same_calibration(before[k], value) for k, value in changes.items()):
         raise ValueError("改变量小于设备可区分的回读精度，请核对当前值并增大步长")
-    sheet = cal.tables[group]
-    paths = {cal.cells[k][1]: v for k, v in changes.items()}
-    raw = exchange(session.path, [sheet.root], paths)
-    result = {f"{group}/{r}/{c}": v for (r, c), v in sheet.read(raw.get(sheet.root)).items()}
+    root = cal.read_paths.get(sheet.root, sheet.root)
+    paths = {root + cal.cells[k][1][len(sheet.root):]: v for k, v in changes.items()}
+    if sheet.topic == "gamma_curve":
+        current = cal.read(session.api, {f"{group}/{i}/0" for i in range(len(sheet.rows))}, read_parameters)
+        curve = [changes.get(key, current.get(key)) for key in (f"{group}/{i}/0" for i in range(len(sheet.rows)))]
+        if None in curve or any(a > b for a, b in zip(curve, curve[1:])):
+            raise ValueError("Gamma 曲线必须从暗到亮保持单调，请核对相邻采样点")
+    raw = exchange(session.api, [root], paths)
+    result = {f"{group}/{r}/{c}": v for (r, c), v in sheet.read(raw.get(root)).items()}
     confirmed = {k for k, v in changes.items() if k in result and same_calibration(result[k], v)}
     session.edited.update(confirmed)
     session.calibration_targets.update({k: changes[k] for k in confirmed})
@@ -461,7 +656,7 @@ def iq_scenes(iq):
     versions = [k for k in first if k.startswith("scene_isp")] if isinstance(first, dict) else []
     if len(versions) != 1 or versions[0] not in ("scene_isp30", "scene_isp39"):
         raise ValueError("无法确定 IQ 场景版本（" + (", ".join(versions) or "缺少版本") +
-                         "）。当前支持 ISP30 及 ISP39 的 3D LUT。")
+                         "）。当前支持 ISP30 和 ISP39。")
     scene_key = versions[0]
     base = first[scene_key]
     if not isinstance(base, dict):
@@ -507,10 +702,12 @@ def iq_value(scene, path):
     return scene
 
 
-def defaults_for(scene):
+def defaults_for(scene, paths=None):
     defaults = {}
-    for key, path in IQ_PATHS.items():
+    for key, path in (IQ_PATHS if paths is None else paths).items():
         value = optional_value(scene, path)
+        if paths is not None:
+            value = isp39.desktop(key, value)
         if key == "gray":
             if type(value) not in (bool, int) or value not in (0, 1):
                 continue
@@ -564,6 +761,8 @@ def export_dependencies(session, key):
     if cell:
         sheet = session.calibration.tables[cell[0]]
         topic = sheet.topic
+        if topic == "lut3d" and session.calibration.scene_key == "scene_isp39":
+            return ("lut3d", "lut_mode")
         if topic == "dpcc":
             column = sheet.columns[int(key.rsplit("/", 1)[1])].field
             return ("dpcc", "dpcc_fast", "dpcc_" + column.split("_")[0].lower())
@@ -605,7 +804,7 @@ def export_iq(session, decisions=None):
         requested.update({"dehaze_filter", "enhance"} & session.baseline.keys())
     if requested & AE_CONTROLS.keys():
         requested.update(AE_CONTROLS.keys() & session.baseline.keys())
-    live = read_live(session.path, requested, session.calibration, runtime=False)
+    live = read_live(session.api, requested, session.calibration, runtime=False)
     state = live["state"]
     if missing := session.edited - state.keys():
         raise ValueError("保存前无法确认以下已修改参数：" + "、".join(sorted(missing)))
@@ -669,7 +868,10 @@ def export_iq(session, decisions=None):
             value = value == GRAY_ON
         elif key in AE_CONTROLS and AE_CONTROLS[key].step:
             value /= AE_CONTROLS[key].scale
-        replace_iq_value(patch, scene, IQ_PATHS[key], value)
+        if session.calibration.scene_key == "scene_isp39":
+            replace_iq_value(patch, scene, session.calibration.control_paths[key], isp39.native(key, value))
+        else:
+            replace_iq_value(patch, scene, IQ_PATHS[key], value)
     return iq
 
 
@@ -708,8 +910,10 @@ def select_node(video, media, sensor, filename, scene_name=None, scene_lookup=Fa
     position = scenes[scene]
     patch = scene_entry(iq, position).get(scene_key, {})
     reference = base if patch is base else merge_scene(base, patch)
-    defaults = defaults_for(reference) if scene_key == "scene_isp30" else {}
-    calibration = Calibration(reference, scene_key)
+    modern = scene_key == "scene_isp39"
+    paths = isp39.paths_for(reference) if modern else None
+    defaults = defaults_for(reference, paths)
+    calibration = Calibration(reference, scene_key, iso_axis=optional_value(iq, "/sensor_calib/iso_list"), control_paths=paths)
     defaults.update(calibration.defaults)
     if not defaults:
         raise ValueError(" ".join(calibration.lut_issues) or f"{iq_file.name} 没有面板支持的参数")
@@ -733,10 +937,18 @@ def select_node(video, media, sensor, filename, scene_name=None, scene_lookup=Fa
     if "focus_range" not in optics:
         defaults.pop("af_position", None)
     reply["optics"] = optics
-    live = read_live(path, defaults.keys(), calibration)
+    api = SessionSocket(path) if modern else path
+    try:
+        live = read_live(api, defaults.keys(), calibration)
+    except BaseException:
+        if modern:
+            api.close()
+        raise
     if not live["state"]:
+        if modern:
+            api.close()
         return {**reply, "offline": "所选 RKAIQ 会话没有可读回的调参项"}, None
-    session = TuningSession(path, iq, defaults, reference, position, pid, listener, route, live["state"].copy(), calibration)
+    session = TuningSession(path, iq, defaults, reference, position, pid, listener, route, live["state"].copy(), calibration, api=api)
     return {**reply, **live}, session
 
 
@@ -745,6 +957,8 @@ def main():
     for line in sys.stdin:
         try:
             message = json.loads(line)
+            if selected and ("select" in message or message == {"list": True}) and isinstance(selected.api, SessionSocket):
+                selected.api.close()
             if message == {"list": True}:
                 selected = None
                 reply = {"nodes": list_nodes()}
@@ -762,6 +976,8 @@ def main():
                     handles = set()
                 if (not os.path.lexists(selected.path)
                         or selected.listener != listener_for(selected.route, selected.path, handles)):
+                    if isinstance(selected.api, SessionSocket):
+                        selected.api.close()
                     selected = None
                     reply = {"error": "所选节点的 3A 会话已变化，请重新扫描", "reselect": True}
                 elif message == {"restore": True}:
@@ -774,4 +990,8 @@ def main():
             reply = {"conflicts": conflict.conflicts}
         except (OSError, ValueError, TypeError, IndexError, KeyError, subprocess.TimeoutExpired) as error:
             reply = {"error": str(error)}
-        print(json.dumps(reply), flush=True)
+        print(json.dumps(reply, ensure_ascii=False, separators=(",", ":")), flush=True)
+        if selected and isinstance(selected.api, SessionSocket) and not select.select([sys.stdin], [], [], IDLE_RELEASE_SECONDS)[0]:
+            selected.api.close()
+    if selected and isinstance(selected.api, SessionSocket):
+        selected.api.close()

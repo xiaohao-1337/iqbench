@@ -295,7 +295,7 @@ class Window(QMainWindow):
     def save(self):
         path, _ = QFileDialog.getSaveFileName(
             self, f"保存 IQ 到本机 · {self.workbench.metadata['iq_scene'].text()}",
-            Path(self.selection).name if self.selection else "", "RKAIQ IQ JSON (*.json)",
+            f"{Path(self.selection).stem}-tuned.json" if self.selection else "", "RKAIQ IQ JSON (*.json)",
         )
         if path and self.state and self.session and not self.closing:
             target = Path(path)

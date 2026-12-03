@@ -14,6 +14,8 @@ from PySide6.QtWidgets import (
 from board.rkaiq_controls import AE_CONTROLS
 
 from .connection import ConnectionPage, STEPS
+from .acceptance import export_record
+from .scene_workflow import SceneWorkflow
 from .comparison import Shot, save_png
 from .session import SshSession, validate_login
 from .theme import STYLE
@@ -97,6 +99,7 @@ class Window(QMainWindow):
         self.workbench.comparison.reference_requested.connect(self.save_reference)
         self.workbench.comparison.retake_requested.connect(self.queue_capture)
         self.workbench.compare.toggled.connect(self.toggle_comparison)
+        self.scenes = SceneWorkflow(self)
 
     def login(self, host, user, password):
         if self.session:
@@ -137,6 +140,8 @@ class Window(QMainWindow):
         self.capture_queued = False
         self.workbench.compare.setChecked(False)
         self.workbench.comparison.reset()
+        self.workbench.scene_page.reset()
+        self.scenes.check = None
         self.workbench.clear_guide_context()
         self.flush.stop()
         self.state.clear()
@@ -175,9 +180,25 @@ class Window(QMainWindow):
             self.open_selection(reply)
         elif operation in ("reference","capture"):
             self.finish_capture(operation, reply)
+        elif operation.startswith("scene_"):
+            self.scenes.finish(operation, reply)
         else:
             self.finish_tuning(operation, reply)
         self.kick()
+
+    def apply_readback(self, reply):
+        if "state" in reply:
+            if reply.get("full_state"):
+                self.state.clear()
+            elif "ranges" in reply:
+                for key in AE_CONTROLS:
+                    self.state.pop(key, None)
+            self.state.update(reply["state"])
+            if "ranges" in reply:
+                self.workbench.set_exposure(reply["ranges"], reply.get("work_mode"), reply.get("actual_exposure", {}))
+                self.scenes.device["mode"] = reply.get("work_mode")
+            if "runtime" in reply:
+                self.workbench.set_runtime(reply["runtime"])
 
     def finish_tuning(self, operation, reply):
         self.sent.clear()
@@ -190,18 +211,7 @@ class Window(QMainWindow):
                 self.export_decisions.update(choices)
             self.render()
             return
-        if "state" in reply:
-            if reply.get("full_state"):
-                self.state.clear()
-            elif "ranges" in reply:
-                for key in AE_CONTROLS:
-                    self.state.pop(key, None)
-            self.state.update(reply["state"])
-            if "ranges" in reply:
-                self.workbench.set_exposure(reply["ranges"], reply.get("work_mode"), reply.get("actual_exposure", {}))
-            if "runtime" in reply:
-                self.workbench.set_runtime(reply["runtime"])
-
+        self.apply_readback(reply)
         error = reply.get("error", reply.get("warning"))
         if error is not None or operation == "export":
             self.export_target = None
@@ -212,8 +222,16 @@ class Window(QMainWindow):
             if operation == "set":
                 self.submit("resync", {"set": {}})
         elif operation == "export":
-            self.workbench.set_status(f'已保存到本机 · {reply["saved"]}', "ok")
+            try:
+                if reply["different_conditions"] or any(self.state.get(k) != v for k, v in reply["observed"].items()):
+                    self.workbench.scene_page.invalidate_reviews()
+                record = export_record(reply, self.scenes.device, self.workbench.scene_page)
+                self.workbench.set_status(f'IQ 已导出 · 本机重载、同规格样机抽验待验证。验收记录 · {record}', "ok")
+            except (OSError, ValueError) as exc:
+                self.workbench.set_status(f'IQ 已保存至 {reply["saved"]}，验收记录保存失败 · {exc}', "error")
         elif operation == "restore":
+            self.workbench.scene_page.reset()
+            self.scenes.render()
             self.workbench.set_status("已恢复打开调参时的原配置，设备回读通过。", "ok")
         elif operation != "resync" and self.export_target is None:
             if self.pending:
@@ -238,6 +256,7 @@ class Window(QMainWindow):
         self.state = reply["state"].copy()
         self.initial = self.state.copy()
         self.workbench.open(self.host, reply)
+        self.scenes.opened(reply)
         self.connection.set_stage(4, None, "设备与 IQ 已加载", "ok")
         self.workbench.set_status(
             reply.get("offline", "设备已连接 · 参数已回读"), "error" if "offline" in reply else "ok",
@@ -252,7 +271,9 @@ class Window(QMainWindow):
     def change_many(self, changes):
         if (self.session and not self.closing and self.export_target is None
                 and self.reference_target is None and not self.restore_queued and self.operation != "restore"
+                and not (self.operation or "").startswith("scene_")
                 and changes and changes.keys() <= self.state.keys()):
+            self.scenes.changed()
             if not self.pending:
                 self.workbench.set_status("正在应用调参改动…", "busy")
             for key, other in (("enhance", "dehaze_filter"), ("dehaze_filter", "enhance")):
@@ -262,17 +283,20 @@ class Window(QMainWindow):
             if self.workbench.compare.isChecked() and self.workbench.comparison.path:
                 self.workbench.comparison.captions[1].setText("当前帧 · 等待参数回读")
             self.workbench.update_targets({**self.sent, **self.pending})
+            self.scenes.render()
             self.kick()
 
     def render(self):
         editable = bool(self.state) and not self.closing and self.export_target is None
         editing = editable and self.reference_target is None and not self.restore_queued and self.operation != "restore"
+        editing = editing and not (self.operation or "").startswith("scene_")
         self.workbench.render(self.state, {**self.sent, **self.pending},
                               editing)
         self.workbench.comparison.actions(editing)
+        self.scenes.render()
 
     def save_reference(self):
-        if self.reference_target or not self.state:
+        if self.reference_target or not self.state or self.workbench.scene_page.active:
             return
         name = datetime.now().strftime("IQBench-%Y%m%d-%H%M%S.png")
         path, _ = QFileDialog.getSaveFileName(self, "保存实拍基准帧到本机", name, "PNG 图像 (*.png)")
@@ -297,8 +321,10 @@ class Window(QMainWindow):
     def queue_capture(self):
         panel = self.workbench.comparison
         if self.workbench.compare.isChecked() and panel.path and self.reference_target is None:
+            self.workbench.scene_page.ready_frame = False
             self.capture_queued = True
             panel.captions[1].setText("当前帧 · 等待更新")
+            self.scenes.render()
             self.kick()
 
     def finish_capture(self, operation, reply):
@@ -315,6 +341,8 @@ class Window(QMainWindow):
             if path is not None:
                 save_png(path, shot.photo)
             panel.show_shot(shot, path)
+            if self.workbench.scene_page.active:
+                self.workbench.scene_page.ready_frame = True
             if path is not None:
                 self.workbench.set_status(f"基准帧已保存 · {path}", "ok")
         except (KeyError, OSError, ValueError) as error:
@@ -370,12 +398,17 @@ class Window(QMainWindow):
         return None
 
     def save(self):
+        if self.workbench.scene_page.active:
+            return
         path, _ = QFileDialog.getSaveFileName(
             self, f"保存 IQ 到本机 · {self.workbench.metadata['iq_scene'].text()}",
             f"{Path(self.selection).stem}-tuned.json" if self.selection else "", "RKAIQ IQ JSON (*.json)",
         )
         if path and self.state and self.session and not self.closing:
             target = Path(path)
+            if target.suffix and target.suffix.lower() != ".json":
+                self.workbench.set_status("请以 .json 扩展名导出 Rockchip IQ。", "error")
+                return
             self.export_decisions.clear()
             self.export_target = target if target.suffix else target.with_suffix(".json")
             self.workbench.set_status("正在确认改动并生成本机 IQ 文件…", "busy")

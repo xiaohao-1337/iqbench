@@ -1,6 +1,7 @@
 """Password-authenticated SSH transport for a single board tuning session."""
 
 import json
+import hashlib
 import logging
 import os
 from pathlib import Path
@@ -237,7 +238,8 @@ class SshSession:
                     if target is not None and "iq" in reply:
                         try:
                             save_iq(target, reply["iq"])
-                            reply = {"saved": str(target)}
+                            del reply["iq"]
+                            reply.update(saved=str(target), sha256=hashlib.sha256(target.read_bytes()).hexdigest())
                         except (OSError, ValueError) as exc:
                             reply = {"error": f"保存失败 · {exc}"}
                     self.notify(operation, reply)

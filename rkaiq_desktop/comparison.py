@@ -73,6 +73,19 @@ def save_png(path, image):
         raise OSError("基准帧保存失败 · " + file.errorString())
 
 
+def sample_rect(image, center):
+    x, y = (round((size-1)*v) for size, v in zip((image.width(), image.height()), center))
+    return QRect(x-10, y-10, 21, 21).intersected(image.rect())
+
+
+def neutral_sample(photo, center):
+    patch = photo.copy(sample_rect(photo, center)).convertToFormat(QImage.Format.Format_RGB888)
+    rows = np.frombuffer(patch.constBits(), dtype=np.uint8).reshape(patch.height(), patch.bytesPerLine())
+    pixels = rows[:, :patch.width()*3].reshape(-1, 3)
+    mean = pixels.mean(axis=0)
+    return mean, bool((pixels.max(axis=1) >= 250).mean() >= .05 or mean.max() < 25)
+
+
 class FrameView(QWidget):
     picked = Signal(float, float)
 
@@ -84,6 +97,7 @@ class FrameView(QWidget):
         self.shot = None
         self.mode = 0
         self.center = (0.5, 0.5)
+        self.mark = False
 
     def regions(self, image):
         src = image.rect()
@@ -108,10 +122,17 @@ class FrameView(QWidget):
             painter.setPen(QColor("#d3dfea"))
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "等待实拍")
             return
-        image = (self.shot.photo, self.shot.photo, self.shot.noise, self.shot.luma_noise)[self.mode]
+        image = self.shot.photo if self.mode < 2 else (self.shot.noise if self.mode == 2 else self.shot.luma_noise)
         src, dest = self.regions(image)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, self.mode == 0)
         painter.drawImage(dest, image, src)
+        if self.mark and self.mode in (0, 1):
+            region = sample_rect(image, self.center)
+            x = dest.x() + (region.x()-src.x())*dest.width()/src.width()
+            y = dest.y() + (region.y()-src.y())*dest.height()/src.height()
+            painter.setPen(QColor("#fbcd38"))
+            painter.drawRect(QRect(round(x), round(y), max(3,round(region.width()*dest.width()/src.width())),
+                                   max(3,round(region.height()*dest.height()/src.height()))))
 
     def mousePressEvent(self, event):
         if self.shot is None or self.mode >= 2 or event.button() != Qt.MouseButton.LeftButton:
@@ -174,6 +195,7 @@ class Comparison(QFrame):
         for view, title, caption in zip(self.views, ("基准帧", "当前帧"), self.captions):
             view.shot = None
             view.center = (.5,.5)
+            view.mark = False
             view.update()
             caption.setText(title)
             caption.setToolTip("")
@@ -198,6 +220,7 @@ class Comparison(QFrame):
     def focus_point(self, x, y):
         for view in self.views:
             view.center = (x, y)
+            view.mark = True
         self.mode.setCurrentIndex(1)
         self.set_mode(1)
 
@@ -212,11 +235,19 @@ class Comparison(QFrame):
             title, attr = ("色度", "chroma_rms") if mode == 2 else ("亮度", "luma_rms")
             message = (f"{title}波动 {getattr(before, attr):.2f} → {getattr(after, attr):.2f}。"
                        "同一位置比较连续 6 帧，越暗越稳定。移动物体也会变亮。")
+        elif self.topic == "wb_mode" and self.views[0].mark:
+            center = self.views[0].center
+            old, bad_before = neutral_sample(before.photo, center)
+            new, bad_after = neutral_sample(after.photo, center)
+            def channels(values):
+                return "/".join(str(round(v)) for v in values)
+            message = f"选区平均 RGB {channels(old)} → {channels(new)}。"
+            message += ("选区有高光截断或太暗，请改选均匀受光的中性区域。" if bad_before or bad_after else
+                        "对照同一中性物体，观察三个通道是否更接近。")
         elif mode == 1:
             message = "两侧显示同一位置的原大像素。查看平坦区的颗粒或边缘的白边，切到全图可重新选点。"
         elif self.topic == "wb_mode":
-            message = (f"平均 Cb/Cr 从 {before.means[1]:.1f}/{before.means[2]:.1f} 到 "
-                       f"{after.means[1]:.1f}/{after.means[2]:.1f}。选择手动通道增益，对照灰卡调整 R 或 B。")
+            message = "点选两张图中同一张灰卡或无反光白纸，查看该处 RGB 和曝光提示。"
         elif self.topic == "gamma_curve":
             message = f"平均亮度 {before.means[0]:.1f} → {after.means[0]:.1f}（8 位）。固定曝光后对照阴影和亮部。"
         else:
@@ -228,6 +259,9 @@ class Comparison(QFrame):
             raise ValueError("副路格式已经改变，请重新保存同尺寸的基准帧。")
         if path is not None:
             self.path = path
+            for view in self.views:
+                view.mark = False
+                view.center = (.5, .5)
             self.captions[0].setText(f"基准帧 · {shot.stamp}")
             self.captions[0].setToolTip(str(path))
             self.views[0].shot = shot

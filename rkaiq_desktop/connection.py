@@ -29,8 +29,8 @@ class ConnectionPage(QWidget):
         layout.setSpacing(16)
         layout.addStretch(1)
         hero, hero_body = box(self, "hero", (20, 15, 20, 15), 4)
-        hero_body.addWidget(label("连接设备", "inverse"))
-        hero_body.addWidget(label("连接板卡后，选择摄像头主链路进入在线调参。", "inverseNote", wrap=True))
+        hero_body.addWidget(label("开始调一颗新摄像头", "inverse"))
+        hero_body.addWidget(label("先让摄像头稳定出图，再连接板卡。工作台将引导你拍摄日常场景、比较效果并导出 IQ。", "inverseNote", wrap=True))
         layout.addWidget(hero)
 
         columns = QHBoxLayout()

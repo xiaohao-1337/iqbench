@@ -1,5 +1,6 @@
 """Serve the Windows panel over an SSH session's standard input and output."""
 
+import hashlib
 import json
 import math
 import os
@@ -22,7 +23,7 @@ from rkaiq_controls import (
 )
 from rkaiq_gray import GRAY_SET, U32, gray_mode, read_exact, request
 from rkaiq_media import (
-    discover, iq_choices, iq_files, iq_name, isp_version, listener_for, loaded_iq, optical_context, owner, process_handles, server_handles,
+    discover, iq_choices, iq_files, iq_name, isp_version, listener_for, loaded_iq, optical_context, owner, process_handles, profile_context, server_handles,
 )
 
 
@@ -65,6 +66,9 @@ class TuningSession:
     edited: set = field(default_factory=set)
     touched: dict = field(default_factory=dict)
     calibration_targets: dict = field(default_factory=dict)
+    checkpoint: dict | None = None
+    step_writes: dict = field(default_factory=dict)
+    wrote: bool = False
 
     def __post_init__(self):
         self.initial = self.state.copy()
@@ -73,10 +77,13 @@ class TuningSession:
 
     def remember_write(self, changes):
         # Record before the socket write: it can take effect even if readback fails.
+        self.wrote = True
         for key, value in changes.items():
             if key not in self.initial:
                 self.initial[key] = self.state[key]
             self.touched[key] = value
+            if self.checkpoint is not None:
+                self.step_writes[key] = value
 
 
 def iq_packet(command, operations):
@@ -270,6 +277,10 @@ def exposure_capabilities(path, attributes, modern=False):
         luma = optional_value(info, "/linExpInfo/meanLuma" if modern else "/LinAeInfo/MeanLuma")
         if number(luma):
             current["mean_luma"] = luma
+        if modern:
+            iso = optional_value(info, "/linExpInfo/expParam/iso")
+            if number(iso) and iso > 0:
+                current["iso"] = iso
     return mode, group, ranges, current
 
 
@@ -487,6 +498,8 @@ def read_live(path, available, calibration, *, runtime=True):
     reply = {"state": state, "ranges": ranges, "work_mode": mode, "actual_exposure": current, "full_state": True}
     if runtime:
         reply["runtime"] = runtime_context(path, available) if calibration.scene_key == "scene_isp30" else {}
+        if "iso" in current:
+            reply["runtime"]["iso"] = current["iso"]
         if modern and any(t.topic == "lut3d" for t in calibration.tables.values()):
             status = read_parameters(path, [isp39.LUT_STATUS]).get(isp39.LUT_STATUS) or {}
             detail = status.get("alut3dStatus") or {}
@@ -597,14 +610,23 @@ def update_live(session, updates, *, restoring=False):
 
 def restore_initial(session, *, on_exit=False):
     initial = {k: session.initial[k] for k in session.touched} if on_exit else session.initial.copy()
+    reply = restore_values(session, initial, session.touched if on_exit else None)
+    if "warning" not in reply:
+        session.touched.clear()
+        session.checkpoint = None
+        session.step_writes.clear()
+    return reply
+
+
+def restore_values(session, initial, last_writes=None):
     overview = read_live(session.api, session.baseline.keys(), session.calibration)
     current = overview["state"]
     session.state = current
     changes = {key: value for key, value in initial.items() if key in current and current[key] != value}
     warnings = []
-    if on_exit:
+    if last_writes is not None:
         # Preserve newer writes made by another controller to the same setting.
-        conflicts = [k for k in changes if not matches(current[k], session.touched[k])]
+        conflicts = [k for k in changes if not matches(current[k], last_writes[k])]
         for key in conflicts:
             del changes[key]
         if conflicts:
@@ -638,8 +660,37 @@ def restore_initial(session, *, on_exit=False):
         reply["warning"] = "未能恢复：" + "、".join(remaining[:12])
         if warnings:
             reply["warning"] += " · " + " · ".join(warnings)
-    else:
-        session.touched.clear()
+    return reply
+
+
+def scene_step(session, action):
+    if action == "begin":
+        if session.checkpoint is not None:
+            raise ValueError("请先完成当前场景。")
+        live = read_live(session.api, session.baseline.keys(), session.calibration)
+        frame = preview.capture(session.route)
+        session.state = live["state"].copy()
+        session.checkpoint = dict(state=session.state.copy(), touched=session.touched.copy(),
+                                  edited=session.edited.copy(), targets=session.calibration_targets.copy())
+        session.step_writes.clear()
+        return {**live, "frame": frame}
+    checkpoint = session.checkpoint
+    if checkpoint is None or action not in ("keep", "undo"):
+        raise ValueError("当前没有可处理的场景。")
+    reply = {}
+    if action == "undo":
+        missing = session.step_writes.keys() - checkpoint["state"].keys()
+        if missing:
+            raise ValueError("场景开始时缺少读数，无法确认撤销：" + "、".join(sorted(missing)[:12]))
+        values = {key: checkpoint["state"][key] for key in session.step_writes}
+        reply = restore_values(session, values, session.step_writes.copy())
+        if "warning" in reply:
+            return reply
+        session.touched = checkpoint["touched"]
+        session.edited = checkpoint["edited"]
+        session.calibration_targets = checkpoint["targets"]
+    session.checkpoint = None
+    session.step_writes.clear()
     return reply
 
 
@@ -819,7 +870,7 @@ def export_dependencies(session, key):
             "cgc_ratio": ("cgc", "cgc_limit"), "ae_flicker_hz": ("ae_flicker",)}.get(key, ())
 
 
-def export_iq(session, decisions=None):
+def export_iq(session, decisions=None, evidence=None):
     if not session.edited:
         return session.iq
     if decisions is not None and not isinstance(decisions, dict):
@@ -900,11 +951,41 @@ def export_iq(session, decisions=None):
             replace_iq_value(patch, scene, session.calibration.control_paths[key], isp39.native(key, value))
         else:
             replace_iq_value(patch, scene, IQ_PATHS[key], value)
+    if evidence is not None:
+        evidence["written"] = sorted(changed)
+        evidence["checks"] = sorted(changed | required)
+        evidence["observed"] = {k: live["state"][k] for k in changed}
+        evidence["different_conditions"] = any(k not in changed and not matches(state[k], session.baseline[k])
+                                               for k in required) or any(
+            key in session.calibration_targets and item.get("use") == "target" for key, item in (decisions or {}).items())
     return iq
 
 
 def list_nodes():
     return [{key: route[key] for key in ("video", "media", "sensor")} for route in discover()]
+
+
+def verify_loaded(session, digest, keys, expected_mode):
+    if session.wrote:
+        raise ValueError("请在加载导出 IQ 后重新连接，并在调参之前验收。")
+    files = iq_files()
+    loaded = loaded_iq(session.route, session.pid, files.values())
+    if loaded is None:
+        raise ValueError("3A 启动日志未能确认已加载的 IQ。")
+    info = profile_context(session.route, session.pid)
+    if loaded.stat().st_ctime >= info.get("service_started", 0) - 1:
+        raise ValueError("IQ 文件时间无法确认为早于本次 3A 启动，请重新加载后再验收。")
+    if hashlib.sha256(loaded.read_bytes()).hexdigest() != digest:
+        raise ValueError("当前 3A 加载文件与导出 JSON 的 SHA-256 不一致。")
+    if not isinstance(keys, list) or not keys or any(not isinstance(k, str) or k not in session.baseline for k in keys):
+        raise ValueError("没有可核对的导出参数，或当前 IQ 场景与记录不同。")
+    if expected_mode is None or optional_value(read_parameters(session.api, [WORK_MODE]).get(WORK_MODE), "/mode") != expected_mode:
+        raise ValueError("当前线性或 HDR 模式与导出记录不同，或无法确认。")
+    live = read_live(session.api, set(keys), session.calibration, runtime=False)
+    different = [k for k in keys if not matches(live["state"].get(k), session.baseline[k])]
+    if different:
+        raise ValueError("启动回读未通过：" + "、".join(different[:12]))
+    return {"frame": preview.capture(session.route), "checked": len(keys)}
 
 
 def select_node(video, media, sensor, filename, scene_name=None, scene_lookup=False):
@@ -919,7 +1000,8 @@ def select_node(video, media, sensor, filename, scene_name=None, scene_lookup=Fa
     iq_file = files.get(filename)
     if iq_file is None:
         raise ValueError("IQ 文件已变化，请重新扫描并选择")
-    iq = json.loads(iq_file.read_text(encoding="utf-8-sig"))
+    iq_bytes = iq_file.read_bytes()
+    iq = json.loads(iq_bytes.decode("utf-8-sig"))
     scene_key, base, scenes = iq_scenes(iq)
     hw = isp_version(route)
     if hw is not None and scene_key != f"scene_isp{hw}":
@@ -961,10 +1043,13 @@ def select_node(video, media, sensor, filename, scene_name=None, scene_lookup=Fa
     if not listener or not os.path.lexists(path):
         return {**reply, "offline": "所选 sensor 的调参 socket 不可用"}, None
 
-    optics = optical_context(route) if scene_key == "scene_isp30" else {}
+    optics = optical_context(route, focus=not modern)
     if "focus_range" not in optics:
         defaults.pop("af_position", None)
     reply["optics"] = optics
+    reply["profile"] = {**profile_context(route, pid), "isp": hw,
+                        "base_sha256": hashlib.sha256(iq_bytes).hexdigest(),
+                        "loaded_selection": loaded == iq_file}
     api = SessionSocket(path) if modern else path
     try:
         live = read_live(api, defaults.keys(), calibration)
@@ -1032,8 +1117,17 @@ def main():
                     reply = restore_initial(selected)
                 elif message == {"capture": True}:
                     reply = {"frame": preview.capture(selected.route)}
+                elif "scene_step" in message:
+                    reply = scene_step(selected, message["scene_step"])
+                elif "verify_profile" in message:
+                    reply = verify_loaded(selected, message["verify_profile"], message["keys"], message["mode"])
                 elif message.get("export") is True:
-                    reply = {"iq": export_iq(selected, message.get("decisions"))}
+                    evidence = {"written": [], "checks": [], "observed": {}, "different_conditions": False}
+                    iq = export_iq(selected, message.get("decisions"), evidence)
+                    if not evidence["checks"]:
+                        evidence["checks"] = [k for k in ("brightness", "contrast", "saturation", "wb_mode", "ae_mode")
+                                              if k in selected.baseline and k in selected.state]
+                    reply = {"iq": iq, **evidence}
                 else:
                     reply = update_live(selected, message["set"])
             except ExportConflicts as conflict:

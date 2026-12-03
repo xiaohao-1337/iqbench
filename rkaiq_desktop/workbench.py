@@ -16,6 +16,7 @@ from .calibration import CalibrationEditor
 from .comparison import Comparison
 from .guide import GuideWindow
 from .guide_topics import TOPICS
+from .scenes import ScenePage
 from .widgets import Combo, GammaPlot, Slider, box, button, label
 
 
@@ -193,6 +194,11 @@ class Workbench(QWidget):
         nav.addSpacing(8)
         self.pages = QStackedWidget()
         self.navigation = QButtonGroup(self)
+        self.scene_page = ScenePage()
+        self.scene_nav = button("场景调优", lambda: self.pages.setCurrentIndex(len(PAGES)), "nav")
+        self.scene_nav.setCheckable(True)
+        self.navigation.addButton(self.scene_nav, len(PAGES))
+        nav.addWidget(self.scene_nav)
         for index, name in enumerate(PAGES):
             navigation = button(name, lambda index=index: self.pages.setCurrentIndex(index), "nav")
             navigation.setCheckable(True)
@@ -236,6 +242,10 @@ class Workbench(QWidget):
         content.addWidget(self.comparison)
         content.addWidget(self.pages, 1)
         self.build_pages()
+        scene_scroll = QScrollArea()
+        scene_scroll.setWidgetResizable(True)
+        scene_scroll.setWidget(self.scene_page)
+        self.pages.addWidget(scene_scroll)
         self.set_hints(self.show_hints.isChecked())
         self.show_hints.toggled.connect(self.set_hints)
 
@@ -481,6 +491,8 @@ class Workbench(QWidget):
             row.parentWidget().show()
         self.defaults = reply["defaults"]
         sheets = reply.get("calibration", [])
+        self.scene_tables = sheets
+        self.scene_page.reset()
         self.calibration.set_catalog(sheets, self.defaults, reply.get("lut_issues", ()))
         available = {sheet["topic"] for sheet in sheets}
         self.table_topics = available
@@ -528,6 +540,9 @@ class Workbench(QWidget):
                 self.navigation.button(i).show()
             self.rows["lut_mode"].setVisible("lut_mode" in self.defaults)
             self.pages.setCurrentIndex(PAGES.index("IQ 默认值") if "offline" in reply else 0)
+        self.scene_nav.setVisible(bool(reply["state"]))
+        if reply["state"]:
+            self.pages.setCurrentIndex(len(PAGES))
         self.navigation.button(self.pages.currentIndex()).setChecked(True)
 
     def set_runtime(self, runtime):
@@ -547,7 +562,8 @@ class Workbench(QWidget):
         self.work_mode = mode
         frames = EXPOSURE_FRAMES.get(mode, 0)
         name = "线性" if frames == 1 else f"HDR{frames}" if frames else "未确认"
-        readings = [f"{PARAMETERS[key].label} {value:.6g}" if key in PARAMETERS else f"平均亮度 {value:.5g}"
+        readings = [f"{PARAMETERS[key].label} {value:.6g}" if key in PARAMETERS else
+                    f"{'ISO' if key == 'iso' else '平均亮度'} {value:.5g}"
                     for key, value in (actual or {}).items()]
         self.exposure_note.setText(f"设备工作模式 · {name}。实际曝光（回读时） · {' / '.join(readings) or '未知'}。"
                                    + ("滑块使用设备回报的范围。" if ranges else "设备未提供可用的手动曝光范围。"))

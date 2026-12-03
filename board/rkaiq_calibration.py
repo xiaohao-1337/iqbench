@@ -61,7 +61,7 @@ class Sheet:
             return {}
 
     def metadata(self, key):
-        return dict(id=key, name=self.name, topic=self.topic, note=self.note, axis=self.axis,
+        return dict(id=key, name=self.name, topic=self.topic, note=self.note, axis=self.axis, iso=self.identity.get(("iso",)),
                     rows=self.labels, columns=[list(col[1:]) for col in self.columns],
                     profile={p[0]: value for p, value in self.identity.items()
                              if len(p) == 1 and isinstance(value, str)}, curve=self.curve_metadata())

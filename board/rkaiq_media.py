@@ -1,11 +1,13 @@
 """Discover Rockchip ISP routes and resolve their sensor calibration files."""
 
 from collections import defaultdict
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
+import time
 
 
 ISP = "rkisp-isp-subdev"
@@ -74,18 +76,19 @@ def routes(media):
                "camera_id": int(identity[2]) if identity and identity[2] is not None else None}
 
 
-def optical_context(route):
+def optical_context(route, *, focus=True):
     """Read the sensor format and the focus range for the same camera module."""
     info = {}
     sensor_node = route.get("sensor_node")
     if not sensor_node:
         return info
     sysfs = Path("/sys/class/video4linux")
-    try:
-        lens = (sysfs / Path(sensor_node).name / "device/of_node/rockchip,camera-module-lens-name").read_bytes()
-        info["lens"] = lens.rstrip(b"\0").decode()
-    except (OSError, UnicodeError):
-        pass
+    for field, prop in (("lens", "lens-name"), ("module", "name")):
+        try:
+            raw = (sysfs / Path(sensor_node).name / "device/of_node" / ("rockchip,camera-module-" + prop)).read_bytes()
+            info[field] = raw.rstrip(b"\0").decode()
+        except (OSError, UnicodeError):
+            pass
     def query(node, option):
         try:
             result = subprocess.run(["v4l2-ctl", "-d", node, *option], capture_output=True,
@@ -97,7 +100,7 @@ def optical_context(route):
     if match := re.search(r"Width/Height\s*:\s*(\d+)/(\d+)", fmt):
         info["resolution"] = f"{match[1]}x{match[2]}"
     identity = SENSOR.match(route["sensor"])
-    if not identity or not identity[1]:
+    if not focus or not identity or not identity[1]:
         return info
     candidates = []
     for node in sysfs.glob("v4l-subdev*"):
@@ -114,6 +117,54 @@ def optical_context(route):
         low, high = candidates[0]
         if max(0, low) <= min(64, high):
             info["focus_range"] = (max(0, low), min(64, high))
+    return info
+
+
+def profile_context(route, pid):
+    """Optional provenance for offline export and subsequent read-only acceptance."""
+    info = {}
+    try:
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        ticks = (Path("/proc") / pid / "stat").read_text().rsplit(")", 1)[1].split()[19]
+        info["service_instance"] = f"{boot}/{pid}/{ticks}"
+        uptime = float(Path("/proc/uptime").read_text().split()[0])
+        info["service_started"] = time.time() - uptime + int(ticks) / os.sysconf("SC_CLK_TCK")
+    except (OSError, IndexError, ValueError):
+        pass
+    try:
+        result = subprocess.run(["dpkg-query", "-W", "-f=${Version}", "camera-engine-rkaiq"],
+                                capture_output=True, text=True, timeout=2)
+        if result.returncode == 0 and result.stdout.strip():
+            info["rkaiq_package"] = result.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    if not info.get("rkaiq_package"):
+        try:
+            proc = Path("/proc") / pid
+            for line in (proc / "maps").read_text().splitlines():
+                fields = line.split(maxsplit=5)
+                if len(fields) != 6 or not fields[5].startswith("/") or not re.fullmatch(
+                        r"librkaiq\.so(?:\.[\d.]+)?", Path(fields[5]).name):
+                    continue
+                digest = hashlib.sha256()
+                with (proc / "root" / fields[5].lstrip("/")).open("rb") as library:
+                    for chunk in iter(lambda: library.read(256*1024), b""):
+                        digest.update(chunk)
+                info["rkaiq_library_sha256"] = digest.hexdigest()
+                break
+        except (OSError, UnicodeError):
+            pass
+    for path in ("/sys/firmware/devicetree/base/serial-number", "/etc/machine-id"):
+        try:
+            raw = Path(path).read_bytes().strip(b"\0\r\n ")
+            if raw:
+                info["board_id"] = hashlib.sha256(raw).hexdigest()
+                break
+        except OSError:
+            pass
+    match = SENSOR.match(route["sensor"])
+    if match:
+        info["sensor_model"] = match[3]
     return info
 
 

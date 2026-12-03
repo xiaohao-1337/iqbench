@@ -4,6 +4,7 @@ import json
 import math
 import os
 import select
+import signal
 import socket
 import struct
 import subprocess
@@ -62,12 +63,20 @@ class TuningSession:
     api: object = field(default=None)
     initial: dict = field(init=False)
     edited: set = field(default_factory=set)
+    touched: dict = field(default_factory=dict)
     calibration_targets: dict = field(default_factory=dict)
 
     def __post_init__(self):
         self.initial = self.state.copy()
         if self.api is None:
             self.api = self.path
+
+    def remember_write(self, changes):
+        # Record before the socket write: it can take effect even if readback fails.
+        for key, value in changes.items():
+            if key not in self.initial:
+                self.initial[key] = self.state[key]
+            self.touched[key] = value
 
 
 def iq_packet(command, operations):
@@ -264,7 +273,7 @@ def exposure_capabilities(path, attributes, modern=False):
     return mode, group, ranges, current
 
 
-def ae_parameters(path, updates, available, edited=None, *, restoring=False, modern=False):
+def ae_parameters(path, updates, available, edited=None, *, restoring=False, modern=False, before_write=None):
     endpoint = isp39.EXP_ATTR if modern else EXPOSURE
     attributes = (exchange(path, [endpoint]) if updates else read_parameters(path, [endpoint])).get(endpoint)
     mode, group, ranges, current = exposure_capabilities(path, attributes, modern)
@@ -308,6 +317,8 @@ def ae_parameters(path, updates, available, edited=None, *, restoring=False, mod
             value /= spec.scale
         field = endpoint + isp39.exposure_field(spec.path.removeprefix(EXPOSURE)) if modern else spec.path
         writes[field] = int(value) if key in flags else value
+    if before_write is not None:
+        before_write(changes)
     confirmed_attributes = exchange(path, [endpoint], writes)[endpoint]
     state = exposure_state(confirmed_attributes, keys, modern)
     confirm_updates(state, changes, edited)
@@ -518,17 +529,20 @@ def update_live(session, updates, *, restoring=False):
             elif group == "ae":
                 state, ranges, mode, current = ae_parameters(
                     session.api, changes, session.baseline.keys(), session.edited, restoring=restoring,
-                    modern=session.calibration.scene_key == "scene_isp39")
+                    modern=session.calibration.scene_key == "scene_isp39", before_write=session.remember_write)
                 reply.update(ranges=ranges, work_mode=mode, actual_exposure=current)
                 for key in AE_CONTROLS:
                     session.state.pop(key, None)
             elif group == "ae_auto":
                 mode = optional_value(read_parameters(session.api, [WORK_MODE]).get(WORK_MODE), "/mode")
+                session.remember_write(changes)
                 state = isp39_auto_exposure(session.api, changes, mode, changes, restoring=restoring)
                 confirm_updates(state, changes, session.edited)
             elif session.calibration.scene_key == "scene_isp39":
+                session.remember_write(changes)
                 state = isp39_parameters(session.api, changes.keys(), session.calibration, changes, session.edited)
             elif group == "gray":
+                session.remember_write(changes)
                 request(session.api, GRAY_SET, U32.pack(changes["gray"]))
                 state = {"gray": gray_mode(session.api)}
                 confirm_updates(state, changes, session.edited)
@@ -570,6 +584,7 @@ def update_live(session, updates, *, restoring=False):
                               read_parameters(session.api, [limit_path]).get(limit_path)]
                     if any(number(limit) and changes["ldch_level"] > limit for limit in limits):
                         raise ValueError("等级超出当前镜头的校正上限")
+                session.remember_write(changes)
                 state = iq_parameters(session.api, changes, session.state.keys(), session.edited)
             reply["state"].update(state)
         except READ_ERRORS as error:
@@ -580,12 +595,20 @@ def update_live(session, updates, *, restoring=False):
     return reply
 
 
-def restore_initial(session):
+def restore_initial(session, *, on_exit=False):
+    initial = {k: session.initial[k] for k in session.touched} if on_exit else session.initial.copy()
     overview = read_live(session.api, session.baseline.keys(), session.calibration)
     current = overview["state"]
     session.state = current
-    changes = {key: value for key, value in session.initial.items() if key in current and current[key] != value}
+    changes = {key: value for key, value in initial.items() if key in current and current[key] != value}
     warnings = []
+    if on_exit:
+        # Preserve newer writes made by another controller to the same setting.
+        conflicts = [k for k in changes if not matches(current[k], session.touched[k])]
+        for key in conflicts:
+            del changes[key]
+        if conflicts:
+            warnings.append("设备读数与本会话写入值不同，已保留：" + "、".join(conflicts[:12]))
     if session.calibration.scene_key == "scene_isp39" and "lut_mode" in session.initial:
         by_mode = {}
         for key in list(changes):
@@ -593,7 +616,8 @@ def restore_initial(session):
             if cell and (mode := lut_table_mode(session.calibration.tables[cell[0]])):
                 by_mode.setdefault(mode, {})[key] = changes.pop(key)
         if by_mode:
-            changes["lut_mode"] = session.initial["lut_mode"]
+            initial.setdefault("lut_mode", current["lut_mode"])
+            changes["lut_mode"] = initial["lut_mode"]
             for mode, cells in by_mode.items():
                 if session.state.get("lut_mode") != mode:
                     switched = update_live(session, {"lut_mode": mode}, restoring=True)
@@ -609,11 +633,13 @@ def restore_initial(session):
             warnings.append(partial["warning"])
     reply = read_live(session.api, session.baseline.keys(), session.calibration) if changes or warnings else overview
     session.state = reply["state"].copy()
-    remaining = [k for k, value in session.initial.items() if not matches(session.state.get(k), value)]
+    remaining = [k for k, value in initial.items() if not matches(session.state.get(k), value)]
     if remaining:
         reply["warning"] = "未能恢复：" + "、".join(remaining[:12])
         if warnings:
             reply["warning"] += " · " + " · ".join(warnings)
+    else:
+        session.touched.clear()
     return reply
 
 
@@ -642,6 +668,7 @@ def update_calibration(session, group, changes):
         curve = [changes.get(key, current.get(key)) for key in (f"{group}/{i}/0" for i in range(len(sheet.rows)))]
         if None in curve or any(a > b for a, b in zip(curve, curve[1:])):
             raise ValueError("Gamma 曲线必须从暗到亮保持单调，请核对相邻采样点")
+    session.remember_write(changes)
     raw = exchange(session.api, [root], paths)
     result = {f"{group}/{r}/{c}": v for (r, c), v in sheet.read(raw.get(root)).items()}
     confirmed = {k for k, v in changes.items() if k in result and same_calibration(result[k], v)}
@@ -953,33 +980,53 @@ def select_node(video, media, sensor, filename, scene_name=None, scene_lookup=Fa
     return {**reply, **live, "preview_issue": preview.availability(route)}, session
 
 
+def same_owner(session):
+    try:
+        handles = process_handles(session.pid)
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    return os.path.lexists(session.path) and session.listener == listener_for(session.route, session.path, handles)
+
+
+def finish_selection(session):
+    try:
+        if session.touched:
+            if not same_owner(session):
+                raise OSError("原 3A 会话已变化，无法核实本次调参是否恢复")
+            result = restore_initial(session, on_exit=True)
+            if "warning" in result:
+                raise OSError(result["warning"])
+    finally:
+        if isinstance(session.api, SessionSocket):
+            session.api.close()
+
+
 def main():
     selected = None
-    for line in sys.stdin:
-        try:
-            message = json.loads(line)
-            if selected and ("select" in message or message == {"list": True}) and isinstance(selected.api, SessionSocket):
-                selected.api.close()
-            if message == {"list": True}:
-                selected = None
-                reply = {"nodes": list_nodes()}
-            elif "select" in message:
-                selected = None
-                reply, selected = select_node(message["select"], message["media"], message["sensor"],
-                                              message.get("iq_file"), message.get("iq_scene"),
-                                              message.get("scene_lookup", False))
-            elif selected is None:
-                raise ValueError("请先选择 ISP 节点")
-            else:
-                try:
-                    handles = process_handles(selected.pid)
-                except FileNotFoundError:
-                    handles = set()
-                if (not os.path.lexists(selected.path)
-                        or selected.listener != listener_for(selected.route, selected.path, handles)):
-                    if isinstance(selected.api, SessionSocket):
-                        selected.api.close()
+    # Bound an abandoned SSH pipe even if TCP never delivers EOF.
+    signal.alarm(75)
+    try:
+        while True:
+            line = sys.stdin.readline()
+            signal.alarm(0)
+            if not line:
+                break
+            try:
+                message = json.loads(line)
+                if selected and ("select" in message or message == {"list": True}):
+                    finish_selection(selected)
                     selected = None
+                if message == {"ping": True}:
+                    reply = {"pong": True}
+                elif message == {"list": True}:
+                    reply = {"nodes": list_nodes()}
+                elif "select" in message:
+                    reply, selected = select_node(message["select"], message["media"], message["sensor"],
+                                                  message.get("iq_file"), message.get("iq_scene"),
+                                                  message.get("scene_lookup", False))
+                elif selected is None:
+                    raise ValueError("请先选择 ISP 节点")
+                elif not same_owner(selected):
                     reply = {"error": "所选节点的 3A 会话已变化，请重新扫描", "reselect": True}
                 elif message == {"restore": True}:
                     reply = restore_initial(selected)
@@ -989,12 +1036,19 @@ def main():
                     reply = {"iq": export_iq(selected, message.get("decisions"))}
                 else:
                     reply = update_live(selected, message["set"])
-        except ExportConflicts as conflict:
-            reply = {"conflicts": conflict.conflicts}
-        except (OSError, ValueError, TypeError, IndexError, KeyError, subprocess.TimeoutExpired) as error:
-            reply = {"error": str(error)}
-        print(json.dumps(reply, ensure_ascii=False, separators=(",", ":")), flush=True)
-        if selected and isinstance(selected.api, SessionSocket) and not select.select([sys.stdin], [], [], IDLE_RELEASE_SECONDS)[0]:
-            selected.api.close()
-    if selected and isinstance(selected.api, SessionSocket):
-        selected.api.close()
+            except ExportConflicts as conflict:
+                reply = {"conflicts": conflict.conflicts}
+            except (OSError, ValueError, TypeError, IndexError, KeyError, subprocess.TimeoutExpired) as error:
+                reply = {"error": str(error)}
+            signal.alarm(75)
+            print(json.dumps(reply, ensure_ascii=False, separators=(",", ":")), flush=True)
+            if selected and isinstance(selected.api, SessionSocket) and selected.api.connection is not None:
+                if not select.select([sys.stdin], [], [], IDLE_RELEASE_SECONDS)[0]:
+                    selected.api.close()
+    finally:
+        signal.alarm(0)
+        # sshd may deliver both EOF and HUP; let an in-progress rollback finish.
+        for sig in (signal.SIGHUP, signal.SIGTERM):
+            signal.signal(sig, signal.SIG_IGN)
+        if selected:
+            finish_selection(selected)

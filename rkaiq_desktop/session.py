@@ -180,9 +180,11 @@ class SshSession:
             return True
         try:
             channel.shutdown_write()
-            deadline = monotonic() + 28
+            deadline = monotonic() + 75
             while not replies.cleaned:
-                replies.read(deadline)
+                reply = replies.read(deadline)
+                if "fatal" in reply:
+                    raise ValueError(reply["fatal"])
         except (OSError, EOFError, paramiko.SSHException):
             return False
         return True
@@ -206,25 +208,32 @@ class SshSession:
                 channel.set_combine_stderr(True)
                 channel.settimeout(0.25)
                 replies = Replies(channel)
-                channel.exec_command("python3 -B -u -c " + shlex.quote(bootstrap))
+                channel.exec_command("exec python3 -I -B -S -u -c " + shlex.quote(bootstrap))
                 self.wait_for(replies, "upload")
                 self.notify("phase", "upload")
                 deployed = True
                 channel.sendall((json.dumps(scripts) + "\n").encode("utf-8"))
                 self.wait_for(replies, "start")
                 self.notify("phase", "start")
+                last_request = monotonic()
                 while not self.stop.is_set():
                     try:
                         command = self.commands.get(timeout=1)
                     except Empty:
                         if channel.closed or not transport.is_active():
                             raise EOFError("SSH 会话已断开，请重新连接")
+                        if monotonic() - last_request >= 15:
+                            channel.sendall(b'{"ping":true}\n')
+                            if self.wait_for(replies) != {"pong": True}:
+                                raise OSError("板端会话心跳异常")
+                            last_request = monotonic()
                         continue
                     if command is None or self.stop.is_set():
                         break
                     operation, message, target = command
                     channel.sendall((json.dumps(message, allow_nan=False) + "\n").encode("utf-8"))
                     reply = self.wait_for(replies)
+                    last_request = monotonic()
                     if target is not None and "iq" in reply:
                         try:
                             save_iq(target, reply["iq"])
@@ -240,5 +249,9 @@ class SshSession:
                 error = str(exc)
             finally:
                 if deployed:
-                    cleaned = self.cleanup(channel, replies)
+                    try:
+                        cleaned = self.cleanup(channel, replies)
+                    except ValueError as exc:
+                        cleaned = False
+                        error = str(exc)
         self.finished(error, cleaned)

@@ -155,9 +155,9 @@ class Window(QMainWindow):
             return
         if operation == "phase":
             if reply == "connected":
-                self.connection.set_stage(1, 1, "SSH 登录成功，正在启动板端会话")
+                self.connection.set_stage(1, 1, "SSH 登录成功，正在检查板卡工具")
             elif reply == "upload":
-                self.connection.set_stage(1, 1, "正在上传临时调参脚本")
+                self.connection.set_stage(1, 1, "正在将调参脚本传入板端内存")
             elif reply == "start":
                 self.scan()
             return
@@ -311,9 +311,9 @@ class Window(QMainWindow):
                 raise ValueError(reply["error"])
             if operation == "capture" and (self.pending or self.restore_queued or self.reference_target or self.capture_queued):
                 return
-            shot, png = Shot.read(reply["frame"])
+            shot = Shot.read(reply["frame"])
             if path is not None:
-                save_png(path, png)
+                save_png(path, shot.photo)
             panel.show_shot(shot, path)
             if path is not None:
                 self.workbench.set_status(f"基准帧已保存 · {path}", "ok")
@@ -416,7 +416,7 @@ class Window(QMainWindow):
             self.closing = True
             self.flush.stop()
             self.render()
-            self.workbench.set_status("正在关闭 SSH 并等待板端清理…", "busy")
+            self.workbench.set_status("正在恢复本次调参并释放板端会话…", "busy")
             self.connection.closing()
             self.session.close()
 
@@ -425,7 +425,7 @@ class Window(QMainWindow):
         if error and stage is not None:
             error = f"{STEPS[stage]}失败 · {error}"
         if not cleaned:
-            error = f"{error}\n未收到板端临时文件清理确认".strip()
+            error = f"{error}\n未能确认板端调参恢复和会话清理".strip()
         self.session = None
         self.operation = None
         self.closing = False

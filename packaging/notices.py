@@ -6,7 +6,7 @@ import shutil
 import sys
 
 
-DEPENDENCIES = ("PySide6-Essentials", "shiboken6", "paramiko", "bcrypt", "cryptography",
+DEPENDENCIES = ("numpy", "PySide6-Essentials", "shiboken6", "paramiko", "bcrypt", "cryptography",
                 "invoke", "PyNaCl", "cffi", "pycparser", "PyInstaller")
 
 

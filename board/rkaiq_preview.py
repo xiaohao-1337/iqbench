@@ -1,11 +1,13 @@
 """Capture a lossless reference and a temporal chroma map from the ISP selfpath."""
 
 import base64
+from contextlib import closing
 import math
+import os
 import re
+import select
 import shutil
 import subprocess
-import tempfile
 import time
 
 
@@ -16,9 +18,8 @@ STEP = 8
 def availability(route):
     if not route.get("preview_node"):
         return "当前 ISP 没有已连接的采集副路。"
-    for tool in ("v4l2-ctl", "ffmpeg"):
-        if not shutil.which(tool):
-            return f"板端实拍需要 {tool}，请在板卡上安装后重新打开调参。"
+    if not shutil.which("v4l2-ctl"):
+        return "此系统未提供 v4l2-ctl，无法从 ISP 副路实拍。"
     return ""
 
 
@@ -27,7 +28,8 @@ def layout(text):
     pixel = re.search(r"Pixel Format\s*:\s*'(NV12|NV21)'", text)
     stride = re.search(r"Bytes per Line\s*:\s*(\d+)", text)
     length = re.search(r"Size Image\s*:\s*(\d+)", text)
-    if not all((size, pixel, stride, length)):
+    planes = re.search(r"Number of planes\s*:\s*(\d+)", text)
+    if not all((size, pixel, stride, length)) or (planes and int(planes[1]) != 1):
         raise ValueError("实拍副路需要单平面 NV12 或 NV21。请检查副路格式。")
     w, h = map(int, size.groups())
     pitch = int(stride[1])
@@ -38,7 +40,7 @@ def layout(text):
     matrix = encoding[1].lower() if encoding else "default"
     if "709" in matrix:
         color = "bt709"
-    elif "2020" in matrix and "constant" not in matrix:
+    elif "2020" in matrix and ("constant" not in matrix or "non-constant" in matrix):
         color = "bt2020"
     elif "601" in matrix or "default" in matrix:
         color = "bt601"
@@ -60,11 +62,35 @@ def checked_run(args, **options):
     try:
         result = subprocess.run(args, stderr=subprocess.PIPE, timeout=8, **options)
     except subprocess.TimeoutExpired:
-        raise ValueError("采集或编码超时，请确认采集端正在出流，再点重新拍摄。") from None
+        raise ValueError("采集超时，请确认采集端正在出流，再点重新拍摄。") from None
     if result.returncode:
         detail = result.stderr.decode(errors="replace").strip()[-240:]
         raise ValueError("实拍失败，请确认副路可用且未被占用。" + detail)
     return result
+
+
+def burst(ctl, size):
+    """Yield complete frames through a pipe and reap the capture process on every exit."""
+    args = [*ctl, "--stream-mmap=3", "--stream-poll", "--stream-skip=8",
+            f"--stream-count={FRAMES}", "--stream-to=-"]
+    deadline = time.monotonic() + 8
+    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+        try:
+            for _ in range(FRAMES):
+                frame = bytearray()
+                while len(frame) < size:
+                    if not select.select([process.stdout], [], [], max(0, deadline-time.monotonic()))[0]:
+                        raise ValueError("采集超时，请确认副路正在出流。")
+                    chunk = os.read(process.stdout.fileno(), min(256*1024, size-len(frame)))
+                    if not chunk:
+                        raise ValueError("未取得完整连续帧，请确认副路空闲且正在出流。")
+                    frame.extend(chunk)
+                yield frame
+            if process.wait(timeout=max(0, deadline-time.monotonic())):
+                raise ValueError("采集进程未正常结束，请重新拍摄。")
+        finally:
+            if process.poll() is None:
+                process.kill()
 
 
 def capture(route):
@@ -76,21 +102,15 @@ def capture(route):
     fmt = checked_run([*ctl, "--get-fmt-video"], stdout=subprocess.PIPE).stdout.decode()
     w, h, pitch, pixel, color, span = layout(fmt)
     size = pitch*h*3//2
-    with tempfile.TemporaryFile() as stream:
-        checked_run([*ctl, "--stream-mmap=3", "--stream-skip=8", f"--stream-count={FRAMES}",
-                     "--stream-to=-"], stdout=stream)
-        if stream.tell() != size*FRAMES:
-            raise ValueError("未取得完整连续帧。请确认摄像头出流且副路空闲，再点重新拍摄。")
-        taken = time.time()
-        stream.seek(0)
-        luma_samples, first_chroma, second_chroma = [], [], []
-        for _ in range(FRAMES):
-            raw = stream.read(size)
+    luma_samples, first_chroma, second_chroma = [], [], []
+    with closing(burst(ctl, size)) as frames:
+        for raw in frames:
             luma_samples.append(b"".join(raw[y*pitch:y*pitch+w:STEP] for y in range(0, h, STEP)))
             uv = memoryview(raw)[pitch*h:]
             for offset, samples in enumerate((first_chroma, second_chroma)):
                 samples.append(b"".join(uv[y*pitch+offset:y*pitch+w:STEP].tobytes()
                                         for y in range(0, h//2, STEP//2)))
+    taken = time.time()
     nw, nh = (w+STEP-1)//STEP, (h+STEP-1)//STEP
     def noise_map(variances):
         pixels = bytearray()
@@ -106,11 +126,6 @@ def capture(route):
     y, cb, cr = (sum(seq[-1])/(nw*nh) for seq in (luma_samples, first_chroma, second_chroma))
     if pixel == "NV21":
         cb, cr = cr, cb
-    image = checked_run(["ffmpeg", "-nostdin", "-v", "error", "-f", "rawvideo", "-pix_fmt", pixel.lower(),
-                         "-s", f"{pitch}x{h}", "-i", "pipe:0", "-frames:v", "1", "-vf",
-                         f"crop={w}:{h}:0:0,scale=in_color_matrix={color}:in_range={span}:out_range=full",
-                         "-pix_fmt", "rgb24", "-threads", "1", "-f", "image2pipe", "-c:v", "png",
-                         "-compression_level", "2", "-pred", "paeth", "pipe:1"], input=raw, stdout=subprocess.PIPE).stdout
-    return {"image": base64.b64encode(image).decode(), "noise": chroma_map, "luma_noise": luma_map,
+    return {"pixels": base64.b64encode(raw).decode(), "stride": pitch, "noise": chroma_map, "luma_noise": luma_map,
             "source": [node, w, h, pixel, color, span], "time": taken,
             "means": [y, cb, cr], "chroma_rms": chroma_rms, "luma_rms": luma_rms}

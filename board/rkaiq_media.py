@@ -159,12 +159,12 @@ def process_handles(pid):
 
 
 def server_handles():
-    result = subprocess.run(["pidof", "rkaiq_3A_server"], capture_output=True, text=True, timeout=3)
     servers = {}
-    for pid in result.stdout.split():
+    for proc in Path("/proc").glob("[0-9]*"):
         try:
-            servers[pid] = process_handles(pid)
-        except FileNotFoundError:
+            if (proc / "comm").read_bytes().strip() == b"rkaiq_3A_server":
+                servers[proc.name] = process_handles(proc.name)
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
             continue
     return servers
 

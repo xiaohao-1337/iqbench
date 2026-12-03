@@ -1,5 +1,6 @@
 """Regressions for preview sampling, capture ordering, and reference lifetime."""
 
+import base64
 from pathlib import Path
 import sys
 import unittest
@@ -10,6 +11,7 @@ from PySide6.QtWidgets import QApplication
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "board"))
 import rkaiq_preview as preview
 from rkaiq_desktop.app import Window
+from rkaiq_desktop.comparison import camera_image
 
 
 class PreviewTests(unittest.TestCase):
@@ -20,6 +22,18 @@ class PreviewTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             preview.layout(text.replace("96", "88"))
         self.assertEqual(list(preview.temporal_variances([b"\x07\x01", b"\x07\x02", b"\x07\x03"])), [0, 1])
+
+    def test_pc_converts_padded_nv12_and_nv21_with_the_declared_range(self):
+        for pixel, chroma in [("NV12", [90, 240]), ("NV21", [240, 90])]:
+            data = {"source": ["self", 2, 2, pixel, "bt601", "limited"], "stride": 4,
+                    "pixels": base64.b64encode(bytes([81,81,0,0]*2 + chroma + [0,0]))}
+            image = camera_image(data)
+            self.assertEqual(image.pixelColor(1, 1).getRgb()[:3], (254, 0, 0))
+            data["source"][5] = "full"
+            self.assertEqual(camera_image(data).pixelColor(0, 0).getRgb()[:3], (238, 14, 14))
+            data["pixels"] = "AA=="
+            with self.assertRaisesRegex(ValueError, "长度"):
+                camera_image(data)
 
     def test_missing_selfpath_never_opens_mainpath(self):
         with patch.object(preview, "checked_run") as run:
@@ -52,7 +66,7 @@ class PreviewTests(unittest.TestCase):
         panel.path = Path("old.png")
         original = panel.views[0].shot = object()
         window.reference_target = Path("new.png")
-        with patch("rkaiq_desktop.app.Shot.read", return_value=(object(), b"PNG")), patch(
+        with patch("rkaiq_desktop.app.Shot.read", return_value=Mock()), patch(
                 "rkaiq_desktop.app.save_png", side_effect=OSError("磁盘空间不足")):
             window.finish_capture("reference", {"frame": {}})
         self.assertIs(panel.views[0].shot, original)

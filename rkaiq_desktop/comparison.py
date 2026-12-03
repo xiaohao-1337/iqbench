@@ -4,11 +4,43 @@ import base64
 from dataclasses import dataclass
 from datetime import datetime
 
+import numpy as np
+
 from PySide6.QtCore import QIODevice, QPoint, QRect, QSaveFile, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QImage, QPainter
 from PySide6.QtWidgets import QComboBox, QFrame, QHBoxLayout, QVBoxLayout, QWidget
 
 from .widgets import button, label
+
+
+def camera_image(data):
+    _, width, height, pixel, matrix, span = data["source"]
+    stride = data["stride"]
+    if not (0 < width <= stride <= 8192 and height > 0 and width*height <= 4096*2160
+            and stride*height <= 8192*2160 and not (width%2 or height%2 or stride%2)
+            and pixel in ("NV12", "NV21") and span in ("full", "limited")):
+        raise ValueError("无效的实拍帧格式")
+    raw = base64.b64decode(data["pixels"], validate=True)
+    if len(raw) != stride*height*3//2:
+        raise ValueError("实拍帧长度与行跨度不符")
+    rows = np.frombuffer(raw, dtype=np.uint8).reshape(-1, stride)[:, :width]
+    kr, kb = {"bt601": (.299, .114), "bt709": (.2126, .0722), "bt2020": (.2627, .0593)}[matrix]
+    rgb = np.empty((height, width, 3), dtype=np.uint8)
+    # Convert in strips to bound working memory even on a 4K frame.
+    for top in range(0, height, 128):
+        bottom = min(top+128, height)
+        y = rows[top:bottom].astype(np.float32)
+        uv = rows[height+top//2:height+bottom//2].astype(np.float32) - 128
+        if span == "limited":
+            y = (y-16) * (255/219)
+            uv *= 255/224
+        cb, cr = (uv[:, offset::2].repeat(2, axis=0).repeat(2, axis=1)
+                  for offset in ((0, 1) if pixel == "NV12" else (1, 0)))
+        red = 2*(1-kr)*cr
+        blue = 2*(1-kb)*cb
+        for channel, delta in enumerate((red, -(kr*red+kb*blue)/(1-kr-kb), blue)):
+            rgb[top:bottom, :, channel] = np.clip(np.rint(y + delta), 0, 255)
+    return QImage(rgb.data, width, height, 3*width, QImage.Format.Format_RGB888).copy()
 
 
 @dataclass
@@ -24,8 +56,7 @@ class Shot:
 
     @classmethod
     def read(cls, data):
-        png = base64.b64decode(data["image"], validate=True)
-        photo = QImage.fromData(png, "PNG")
+        photo = camera_image(data)
         noise = QImage.fromData(base64.b64decode(data["noise"], validate=True), "PGM")
         luma_noise = QImage.fromData(base64.b64decode(data["luma_noise"], validate=True), "PGM")
         w, h = data["source"][1:3]
@@ -33,12 +64,12 @@ class Shot:
                 or luma_noise.size() != noise.size() or (noise.width(), noise.height()) != ((w+7)//8, (h+7)//8)):
             raise ValueError("实拍帧不完整，请重新拍摄。")
         stamp = datetime.fromtimestamp(data["time"]).strftime("%H:%M:%S")
-        return cls(photo, noise, luma_noise, data["source"], stamp, data["means"], data["chroma_rms"], data["luma_rms"]), png
+        return cls(photo, noise, luma_noise, data["source"], stamp, data["means"], data["chroma_rms"], data["luma_rms"])
 
 
-def save_png(path, png):
+def save_png(path, image):
     file = QSaveFile(str(path))
-    if not file.open(QIODevice.OpenModeFlag.WriteOnly) or file.write(png) != len(png) or not file.commit():
+    if not file.open(QIODevice.OpenModeFlag.WriteOnly) or not image.save(file, "PNG") or not file.commit():
         raise OSError("基准帧保存失败 · " + file.errorString())
 
 

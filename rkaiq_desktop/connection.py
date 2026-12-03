@@ -12,7 +12,7 @@ from .theme import update_style
 from .widgets import Picker, box, button, label
 
 
-STEPS = ("SSH 登录", "部署调参脚本", "扫描 ISP 主链路", "加载 IQ 并回读")
+STEPS = ("SSH 登录", "检查工具并传入脚本", "扫描 ISP 主链路", "加载 IQ 并回读")
 
 
 class ConnectionPage(QWidget):
